@@ -17,6 +17,12 @@ extern "C"
 
     GLAPI GLAPIENTRY void* glXGetProcAddress(const char* name);
     GLAPI GLAPIENTRY void* glXGetProcAddressARB(const char* name);
+    GLAPI GLAPIENTRY void* glXGetCurrentContext(void);
+    GLAPI GLAPIENTRY void* glXGetCurrentDisplay(void);
+    GLAPI GLAPIENTRY unsigned long glXGetCurrentDrawable(void);
+    GLAPI GLAPIENTRY unsigned long glXGetCurrentReadDrawable(void);
+    GLAPI GLAPIENTRY int glXQueryExtension(void* dpy, int* errorBase, int* eventBase);
+    GLAPI GLAPIENTRY int glXQueryVersion(void* dpy, int* major, int* minor);
 
 #ifdef __cplusplus
 }

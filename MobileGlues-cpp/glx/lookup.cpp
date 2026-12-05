@@ -54,9 +54,19 @@ void* glXGetProcAddress(const char* name) {
     return dlsym((void*)(~(uintptr_t)0), real_func_name.c_str());
 #else
 
-    void* proc = nullptr;
-
-    proc = dlsym(RTLD_DEFAULT, real_func_name.c_str());
+    void* proc = dlsym(RTLD_DEFAULT, real_func_name.c_str());
+    if (!proc) {
+        static void* self_handle = []() -> void* {
+            Dl_info info{};
+            if (dladdr(reinterpret_cast<void*>(&glXGetProcAddress), &info) != 0 && info.dli_fname) {
+                return dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_LAZY);
+            }
+            return nullptr;
+        }();
+        if (self_handle) {
+            proc = dlsym(self_handle, real_func_name.c_str());
+        }
+    }
 
     if (!proc) {
         LOG_W("Failed to get OpenGL function: %s", real_func_name.c_str())
@@ -69,4 +79,28 @@ void* glXGetProcAddress(const char* name) {
 
 void* glXGetProcAddressARB(const char* name) {
     return glXGetProcAddress(name);
+}
+
+void* glXGetCurrentContext(void) {
+    return nullptr;
+}
+
+void* glXGetCurrentDisplay(void) {
+    return nullptr;
+}
+
+unsigned long glXGetCurrentDrawable(void) {
+    return 0;
+}
+
+unsigned long glXGetCurrentReadDrawable(void) {
+    return 0;
+}
+
+int glXQueryExtension(void* /*dpy*/, int* /*errorBase*/, int* /*eventBase*/) {
+    return 0;
+}
+
+int glXQueryVersion(void* /*dpy*/, int* /*major*/, int* /*minor*/) {
+    return 0;
 }
