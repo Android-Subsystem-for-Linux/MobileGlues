@@ -19,7 +19,11 @@ typedef const char* cstr;
 // platform extension itself. Without the ".so" every dlopen here fails, getGPUInfo() returns an empty string
 // and hasVulkan12() returns 0 on every device.
 static const cstr gles3_lib[] = {"libGLESv3_CM.so", "libGLESv3.so", nullptr};
-static const cstr egl_libs[] = {"libEGL.so", nullptr};
+static const cstr egl_libs[] = {
+#ifndef NO_GBM
+    "libEGL.so.19",
+#endif
+    "libEGL.so", nullptr};
 static const cstr vk_lib[] = {"libvulkan.so", nullptr};
 
 namespace egl_func {

@@ -503,9 +503,15 @@ namespace {
 
 } // namespace
 
+extern "C" int mg_proc_ready(void);
+
 extern "C"
 {
+#ifdef MG_NO_PUBLIC_EGL
+#define EGL_API __attribute__((visibility("hidden")))
+#else
 #define EGL_API __attribute__((visibility("default")))
+#endif
     EGL_API EGLint eglGetError(void) {
         LOG_D("eglGetError");
         LOAD_EGL(eglGetError)
@@ -1102,5 +1108,49 @@ extern "C"
         }
 
         return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(glXGetProcAddress(procname));
+    }
+
+    struct MgEglDispatch {
+        EGLint (*eglGetError)(void);
+        EGLBoolean (*eglInitialize)(EGLDisplay, EGLint*, EGLint*);
+        EGLBoolean (*eglTerminate)(EGLDisplay);
+        const char* (*eglQueryString)(EGLDisplay, EGLint);
+        EGLBoolean (*eglChooseConfig)(EGLDisplay, const EGLint*, EGLConfig*, EGLint, EGLint*);
+        EGLBoolean (*eglGetConfigAttrib)(EGLDisplay, EGLConfig, EGLint, EGLint*);
+        EGLBoolean (*eglBindAPI)(EGLenum);
+        EGLenum (*eglQueryAPI)(void);
+        EGLBoolean (*eglReleaseThread)(void);
+        EGLContext (*eglCreateContext)(EGLDisplay, EGLConfig, EGLContext, const EGLint*);
+        EGLBoolean (*eglDestroyContext)(EGLDisplay, EGLContext);
+        EGLBoolean (*eglMakeCurrent)(EGLDisplay, EGLSurface, EGLSurface, EGLContext);
+        EGLBoolean (*eglQueryContext)(EGLDisplay, EGLContext, EGLint, EGLint*);
+        EGLBoolean (*eglSwapBuffers)(EGLDisplay, EGLSurface);
+        EGLBoolean (*eglSwapBuffersWithDamageKHR)(EGLDisplay, EGLSurface, EGLint*, EGLint);
+        EGLBoolean (*eglSwapBuffersWithDamageEXT)(EGLDisplay, EGLSurface, EGLint*, EGLint);
+        void* (*glXGetProcAddress)(const char*);
+    };
+
+    __attribute__((visibility("default"))) const MgEglDispatch* mg_egl_dispatch(void) {
+        if (!mg_proc_ready()) return nullptr;
+        static const MgEglDispatch kDispatch = {
+            eglGetError,
+            eglInitialize,
+            eglTerminate,
+            eglQueryString,
+            eglChooseConfig,
+            eglGetConfigAttrib,
+            eglBindAPI,
+            eglQueryAPI,
+            eglReleaseThread,
+            eglCreateContext,
+            eglDestroyContext,
+            eglMakeCurrent,
+            eglQueryContext,
+            eglSwapBuffers,
+            eglSwapBuffersWithDamageKHR,
+            eglSwapBuffersWithDamageEXT,
+            glXGetProcAddress,
+        };
+        return &kDispatch;
     }
 }
