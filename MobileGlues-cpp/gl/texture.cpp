@@ -1616,6 +1616,10 @@ void glActiveTexture(GLenum texture) {
     CHECK_GL_ERROR
 }
 
+void glActiveTextureARB(GLenum texture) {
+    glActiveTexture(texture);
+}
+
 void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, void* pixels) {
     LOG()
     LOG_D("glGetTexImage, target: 0x%x, level: %d, format: 0x%x, type: 0x%x, pixels: 0x%x", target, level, format, type,
