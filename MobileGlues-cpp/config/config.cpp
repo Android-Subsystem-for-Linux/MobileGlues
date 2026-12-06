@@ -11,11 +11,14 @@
 #include "cJSON.h"
 #include "stats.h"
 #include <cerrno>
+#include <climits>
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <string>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #define DEBUG 0
 
@@ -38,11 +41,44 @@ char* concatenate(char* str1, char* str2) {
     return result;
 }
 
+static std::string resolve_origin_mg_dir() {
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<void*>(&resolve_origin_mg_dir), &info) == 0 || !info.dli_fname) {
+        return {};
+    }
+    char resolved[PATH_MAX];
+    const char* base = realpath(info.dli_fname, resolved) ? resolved : info.dli_fname;
+    std::string dir(base);
+    size_t slash = dir.find_last_of('/');
+    if (slash == std::string::npos) {
+        return {};
+    }
+    dir.resize(slash);
+    const char* suffixes[] = {"/../../share/mobileglues", "/../share/mobileglues"};
+    for (const char* suffix : suffixes) {
+        std::string candidate = dir + suffix;
+        std::string cfg = candidate + "/config.json";
+        if (access(cfg.c_str(), R_OK) == 0) {
+            char canon[PATH_MAX];
+            if (realpath(candidate.c_str(), canon)) {
+                return std::string(canon);
+            }
+            return candidate;
+        }
+    }
+    return {};
+}
+
 int check_path() {
     if (!mg_directory_path) {
         char* var = getenv("MG_DIR_PATH");
         is_custom_mg_dir = var ? true : false;
-        mg_directory_path = var ? strdup(var) : DEFAULT_MG_DIRECTORY_PATH;
+        if (var) {
+            mg_directory_path = strdup(var);
+        } else {
+            std::string origin_dir = resolve_origin_mg_dir();
+            mg_directory_path = origin_dir.empty() ? DEFAULT_MG_DIRECTORY_PATH : strdup(origin_dir.c_str());
+        }
     }
     config_file_path = concatenate(mg_directory_path, "/config.json");
     log_file_path = concatenate(mg_directory_path, "/latest.log");
