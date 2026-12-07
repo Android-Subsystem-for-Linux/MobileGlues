@@ -271,6 +271,8 @@ void InitGLESCapabilities() {
                 g_gles_caps.GL_NV_polygon_mode = 1;
             } else if (strcmp(extension, "GL_OES_sample_shading") == 0) {
                 g_gles_caps.GL_OES_sample_shading = 1;
+            } else if (strcmp(extension, "GL_OES_EGL_image") == 0) {
+                g_gles_caps.oes_egl_image = 1;
             }
         } else {
             LOG_D("(nullptr)")
@@ -292,6 +294,10 @@ void InitGLESCapabilities() {
     // extension to compile gl_ClipDistance, and apps probe for exactly this string.
     if (g_gles_caps.GL_EXT_clip_cull_distance) {
         AppendExtension("GL_EXT_clip_cull_distance");
+    }
+
+    if (g_gles_caps.oes_egl_image && GLES.glEGLImageTargetTexture2DOES != nullptr) {
+        AppendExtension("GL_OES_EGL_image");
     }
 
     if (g_gles_caps.GL_EXT_disjoint_timer_query && global_settings.ext_timer_query) {
@@ -690,6 +696,22 @@ void init_target_gles() {
     INIT_GLES_FUNC(glGetQueryObjecti64vEXT)
     INIT_GLES_FUNC(glBindFragDataLocationEXT)
     INIT_GLES_FUNC(glMapBufferOES)
+    INIT_GLES_FUNC(glEGLImageTargetTexture2DOES)
+    INIT_GLES_FUNC(glEGLImageTargetRenderbufferStorageOES)
+    if (!GLES.glEGLImageTargetTexture2DOES || !GLES.glEGLImageTargetRenderbufferStorageOES) {
+        LOAD_EGL(eglGetProcAddress)
+        if (egl_eglGetProcAddress) {
+            if (!GLES.glEGLImageTargetTexture2DOES) {
+                GLES.glEGLImageTargetTexture2DOES =
+                    (glEGLImageTargetTexture2DOES_PTR)egl_eglGetProcAddress("glEGLImageTargetTexture2DOES");
+            }
+            if (!GLES.glEGLImageTargetRenderbufferStorageOES) {
+                GLES.glEGLImageTargetRenderbufferStorageOES =
+                    (glEGLImageTargetRenderbufferStorageOES_PTR)egl_eglGetProcAddress(
+                        "glEGLImageTargetRenderbufferStorageOES");
+            }
+        }
+    }
 
     INIT_GLES_FUNC(glMultiDrawArraysIndirectEXT)
     INIT_GLES_FUNC(glMultiDrawElementsIndirectEXT)

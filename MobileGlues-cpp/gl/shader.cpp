@@ -28,6 +28,11 @@ UnorderedMap<GLuint, bool> shader_map_is_sampler_buffer_emulated;
 // no entry.
 UnorderedMap<GLuint, std::vector<uniform_default_t>> shader_uniform_defaults;
 
+// Original desktop GLSL source passed to glShaderSource so glGetShaderiv(
+// GL_SHADER_SOURCE_LENGTH) and glGetShaderSource return what the application
+// uploaded rather than the translated ESSL length/text.
+static UnorderedMap<GLuint, std::string> shader_original_sources;
+
 bool can_run_essl3(unsigned int esversion, const char* glsl) {
     if (strncmp(glsl, "#version 100", 12) == 0) {
         return true;
@@ -108,6 +113,7 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string, c
         LOG_D("\n[INFO] [Shader] Converted Shader source: \n%s", essl_src.c_str())
     }
     if (!essl_src.empty()) {
+        shader_original_sources[shader] = glsl_src;
         shaderInfo.id = shader;
         shaderInfo.converted = essl_src;
         const char* converted = essl_src.c_str();
@@ -122,6 +128,14 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string, c
 void glGetShaderiv(GLuint shader, GLenum pname, GLint* params) {
     LOG()
     GLES.glGetShaderiv(shader, pname, params);
+    if (pname == GL_SHADER_SOURCE_LENGTH && params != nullptr) {
+        auto it = shader_original_sources.find(shader);
+        if (it != shader_original_sources.end()) {
+            *params = it->second.empty() ? 0 : static_cast<GLint>(it->second.size() + 1);
+            CHECK_GL_ERROR
+            return;
+        }
+    }
     if (global_settings.ignore_error >= IgnoreErrorLevel::Partial && pname == GL_COMPILE_STATUS && !*params) {
         GLchar infoLog[512];
         GLES.glGetShaderInfoLog(shader, 512, nullptr, infoLog);
@@ -131,6 +145,52 @@ void glGetShaderiv(GLuint shader, GLenum pname, GLint* params) {
     }
     CHECK_GL_ERROR
 }
+
+void glGetShaderSource(GLuint shader, GLsizei bufSize, GLsizei* length, GLchar* source) {
+    LOG()
+    auto it = shader_original_sources.find(shader);
+    if (it == shader_original_sources.end()) {
+        GLES.glGetShaderSource(shader, bufSize, length, source);
+        CHECK_GL_ERROR
+        return;
+    }
+    if (bufSize < 0) {
+        mg_set_gl_error(GL_INVALID_VALUE);
+        return;
+    }
+    if (bufSize == 0 || source == nullptr) {
+        if (length != nullptr) *length = 0;
+        return;
+    }
+    const std::string& orig = it->second;
+    const size_t copy_len = std::min(orig.size(), static_cast<size_t>(bufSize - 1));
+    if (copy_len > 0) {
+        memcpy(source, orig.data(), copy_len);
+    }
+    source[copy_len] = '\0';
+    if (length != nullptr) {
+        *length = static_cast<GLsizei>(copy_len);
+    }
+}
+
+void glDeleteShader(GLuint shader) {
+    LOG()
+    if (shader != 0) {
+        shader_original_sources.erase(shader);
+        shader_uniform_defaults.erase(shader);
+        shader_map_is_sampler_buffer_emulated.erase(shader);
+    }
+    GLES.glDeleteShader(shader);
+    CHECK_GL_ERROR
+}
+
+#ifndef __APPLE__
+extern "C" {
+GLAPI GLAPIENTRY void glGetShaderSourceARB(GLuint shader, GLsizei bufSize, GLsizei* length, GLchar* source)
+    __attribute__((alias("glGetShaderSource")));
+GLAPI GLAPIENTRY void glDeleteShaderARB(GLuint shader) __attribute__((alias("glDeleteShader")));
+}
+#endif
 
 GLuint glCreateShader(GLenum shaderType) {
     if (global_settings.fsr1_setting != FSR1_Quality_Preset::Disabled && !fsrInitialized) {
