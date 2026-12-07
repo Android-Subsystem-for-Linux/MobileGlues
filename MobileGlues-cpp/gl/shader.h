@@ -32,6 +32,8 @@ extern "C"
                                          const GLint* length);
 
     GLAPI GLAPIENTRY void glGetShaderiv(GLuint shader, GLenum pname, GLint* params);
+    GLAPI GLAPIENTRY void glGetShaderSource(GLuint shader, GLsizei bufSize, GLsizei* length, GLchar* source);
+    GLAPI GLAPIENTRY void glDeleteShader(GLuint shader);
 
 #ifdef __cplusplus
 }

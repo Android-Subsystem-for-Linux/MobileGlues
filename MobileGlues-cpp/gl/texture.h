@@ -55,6 +55,8 @@ extern "C"
     GLAPI GLAPIENTRY void glTexParameteri(GLenum target, GLenum pname, GLint param);
     GLAPI GLAPIENTRY void glClearTexImage(GLuint texture, GLint level, GLenum format, GLenum type, const void* data);
     GLAPI GLAPIENTRY void glPixelStorei(GLenum pname, GLint param);
+    GLAPI GLAPIENTRY void glEGLImageTargetTexture2DOES(GLenum target, GLeglImageOES image);
+    GLAPI GLAPIENTRY void glEGLImageTargetRenderbufferStorageOES(GLenum target, GLeglImageOES image);
 
 #ifdef __cplusplus
 }

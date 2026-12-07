@@ -1374,6 +1374,54 @@ void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum int
     CHECK_GL_ERROR_NO_INIT
 }
 
+void glEGLImageTargetTexture2DOES(GLenum target, GLeglImageOES image) {
+    LOG()
+    LOG_D("glEGLImageTargetTexture2DOES, target: %s, image: %p", glEnumToString(target), image)
+    if (!GLES.glEGLImageTargetTexture2DOES) {
+        mg_set_gl_error(GL_INVALID_OPERATION);
+        return;
+    }
+    GLES.glEGLImageTargetTexture2DOES(target, image);
+
+    TextureTarget targetR = ConvertGLEnumToTextureTarget(target);
+    if (targetR != TextureTarget::UNKNWON) {
+        auto& currentUnit = GetTextureUnit(GetCurrentTextureUnitIndex());
+        auto* tex = currentUnit.GetBindingSlot(targetR).GetBoundObject();
+        if (tex) {
+            tex->target = targetR;
+            tex->depth = 1;
+            tex->swizzle_param[0] = GL_RED;
+            tex->swizzle_param[1] = GL_GREEN;
+            tex->swizzle_param[2] = GL_BLUE;
+            tex->swizzle_param[3] = GL_ALPHA;
+            if (target == GL_TEXTURE_2D && GLES.glGetTexLevelParameteriv) {
+                GLint width = 0;
+                GLint height = 0;
+                GLint internalFormat = 0;
+                GLES.glGetTexLevelParameteriv(target, 0, GL_TEXTURE_WIDTH, &width);
+                GLES.glGetTexLevelParameteriv(target, 0, GL_TEXTURE_HEIGHT, &height);
+                GLES.glGetTexLevelParameteriv(target, 0, GL_TEXTURE_INTERNAL_FORMAT, &internalFormat);
+                tex->width = width;
+                tex->height = height;
+                tex->internal_format = static_cast<GLenum>(internalFormat);
+                tex->format = GL_RGBA;
+            }
+        }
+    }
+    CHECK_GL_ERROR
+}
+
+void glEGLImageTargetRenderbufferStorageOES(GLenum target, GLeglImageOES image) {
+    LOG()
+    LOG_D("glEGLImageTargetRenderbufferStorageOES, target: %s, image: %p", glEnumToString(target), image)
+    if (!GLES.glEGLImageTargetRenderbufferStorageOES) {
+        mg_set_gl_error(GL_INVALID_OPERATION);
+        return;
+    }
+    GLES.glEGLImageTargetRenderbufferStorageOES(target, image);
+    CHECK_GL_ERROR
+}
+
 void glGetTexLevelParameterfv(GLenum target, GLint level, GLenum pname, GLfloat* params) {
     LOG()
     LOG_D("glGetTexLevelParameterfv,target: %d, level: %d, pname: %d", target, level, pname)
