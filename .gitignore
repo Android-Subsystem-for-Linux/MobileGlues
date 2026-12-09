@@ -1,4 +1,5 @@
 /build
+/bazel-*
 .cxx/
 .idea/
 src/main/cpp/.vs
