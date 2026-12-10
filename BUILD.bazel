@@ -60,12 +60,6 @@ _MACOS_MIN_FLAGS = select({
     "//conditions:default": [],
 })
 
-_TLS_COPTS = select({
-    "@platforms//os:android": ["-ftls-model=local-dynamic"],
-    "@platforms//os:linux": ["-ftls-model=local-dynamic"],
-    "//conditions:default": [],
-})
-
 py_binary(
     name = "glslang_build_info_tool",
     srcs = ["MobileGlues-cpp/3rdparty/glslang/build_info.py"],
@@ -176,7 +170,7 @@ cc_library(
     ] + select({
         "@platforms//os:windows": ["-DGLSLANG_OSINCLUDE_WIN32=1"],
         "//conditions:default": ["-DGLSLANG_OSINCLUDE_UNIX=1"],
-    }) + _TLS_COPTS + _OPT_COPTS + _MACOS_MIN_FLAGS,
+    }) + _OPT_COPTS + _MACOS_MIN_FLAGS,
     includes = [
         "MobileGlues-cpp/3rdparty/glslang",
         "MobileGlues-cpp/3rdparty/glslang/generated/include",
@@ -225,7 +219,7 @@ cc_library(
         "-ffunction-sections",
         "-fdata-sections",
         "-DSPIRV_CROSS_C_API_GLSL=1",
-    ] + _TLS_COPTS + _OPT_COPTS,
+    ] + _OPT_COPTS,
     includes = ["MobileGlues-cpp/3rdparty/SPIRV-Cross"],
 )
 
@@ -241,7 +235,7 @@ cc_library(
         "-funwind-tables",
         "-ffunction-sections",
         "-fdata-sections",
-    ] + _TLS_COPTS + _OPT_COPTS,
+    ] + _OPT_COPTS,
     includes = ["MobileGlues-cpp/config"],
 )
 
@@ -324,7 +318,7 @@ cc_library(
             "-DEGLAPI=",
         ],
         "//conditions:default": [],
-    }) + _TLS_COPTS + _OPT_COPTS,
+    }) + _OPT_COPTS,
     target_compatible_with = _ELF_OS,
     alwayslink = True,
     deps = [
