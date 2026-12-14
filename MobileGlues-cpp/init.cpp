@@ -7,8 +7,10 @@
 
 #include "includes.h"
 
+#ifndef MG_NO_PUBLIC_EGL
 struct static_block_t {
     static_block_t() { proc_init(); }
 };
 
 static static_block_t static_block;
+#endif
