@@ -439,9 +439,37 @@ void glDrawBuffer(GLenum buffer) {
     }
     CHECK_GL_ERROR;
 }
+static GLenum map_default_fbo_buffer(GLenum buf) {
+    switch (buf) {
+    case GL_BACK_LEFT:
+    case GL_FRONT_LEFT:
+    case GL_FRONT:
+    case GL_LEFT:
+    case GL_FRONT_AND_BACK:
+        return GL_BACK;
+    default:
+        return buf;
+    }
+}
+
 void glDrawBuffers(GLsizei n, const GLenum* bufs) {
     LOG()
     if (current_draw_fbo == 0) {
+        if (n > 0 && bufs != nullptr) {
+            constexpr GLsizei kStackMax = 16;
+            GLenum stack_bufs[kStackMax];
+            std::vector<GLenum> heap_bufs;
+            GLenum* mapped = stack_bufs;
+            if (n > kStackMax) {
+                heap_bufs.resize(static_cast<size_t>(n));
+                mapped = heap_bufs.data();
+            }
+            for (GLsizei i = 0; i < n; ++i) {
+                mapped[i] = map_default_fbo_buffer(bufs[i]);
+            }
+            GLES.glDrawBuffers(n, mapped);
+            return;
+        }
         GLES.glDrawBuffers(n, bufs);
         return;
     }
@@ -536,7 +564,11 @@ void glDrawBuffers(GLsizei n, const GLenum* bufs) {
     GLES.glDrawBuffers(n, new_bufs.data());
 }
 void glReadBuffer(GLenum src) {
-    if (current_read_fbo != 0 && src >= GL_COLOR_ATTACHMENT0 && src < GL_COLOR_ATTACHMENT0 + max_color_attachments_or_default()) {
+    if (current_read_fbo == 0) {
+        GLES.glReadBuffer(map_default_fbo_buffer(src));
+        return;
+    }
+    if (src >= GL_COLOR_ATTACHMENT0 && src < GL_COLOR_ATTACHMENT0 + max_color_attachments_or_default()) {
         framebuffer_t& fbo = get_framebuffer(current_read_fbo);
         init_framebuffer(fbo);
         const size_t index = static_cast<size_t>(src - GL_COLOR_ATTACHMENT0);
