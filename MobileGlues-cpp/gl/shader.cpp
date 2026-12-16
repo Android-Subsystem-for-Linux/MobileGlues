@@ -6,6 +6,7 @@
 // End of Source File Header
 
 #include <cctype>
+#include <mutex>
 #include "shader.h"
 
 #include <GL/gl.h>
@@ -31,6 +32,7 @@ UnorderedMap<GLuint, std::vector<uniform_default_t>> shader_uniform_defaults;
 // Original desktop GLSL source passed to glShaderSource so glGetShaderiv(
 // GL_SHADER_SOURCE_LENGTH) and glGetShaderSource return what the application
 // uploaded rather than the translated ESSL length/text.
+static std::mutex shader_original_sources_mutex;
 static UnorderedMap<GLuint, std::string> shader_original_sources;
 
 bool can_run_essl3(unsigned int esversion, const char* glsl) {
@@ -113,7 +115,10 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string, c
         LOG_D("\n[INFO] [Shader] Converted Shader source: \n%s", essl_src.c_str())
     }
     if (!essl_src.empty()) {
-        shader_original_sources[shader] = glsl_src;
+        {
+            std::lock_guard<std::mutex> lock(shader_original_sources_mutex);
+            shader_original_sources[shader] = glsl_src;
+        }
         shaderInfo.id = shader;
         shaderInfo.converted = essl_src;
         const char* converted = essl_src.c_str();
@@ -129,9 +134,18 @@ void glGetShaderiv(GLuint shader, GLenum pname, GLint* params) {
     LOG()
     GLES.glGetShaderiv(shader, pname, params);
     if (pname == GL_SHADER_SOURCE_LENGTH && params != nullptr) {
-        auto it = shader_original_sources.find(shader);
-        if (it != shader_original_sources.end()) {
-            *params = it->second.empty() ? 0 : static_cast<GLint>(it->second.size() + 1);
+        bool found = false;
+        GLint len = 0;
+        {
+            std::lock_guard<std::mutex> lock(shader_original_sources_mutex);
+            auto it = shader_original_sources.find(shader);
+            if (it != shader_original_sources.end()) {
+                len = it->second.empty() ? 0 : static_cast<GLint>(it->second.size() + 1);
+                found = true;
+            }
+        }
+        if (found) {
+            *params = len;
             CHECK_GL_ERROR
             return;
         }
@@ -148,35 +162,45 @@ void glGetShaderiv(GLuint shader, GLenum pname, GLint* params) {
 
 void glGetShaderSource(GLuint shader, GLsizei bufSize, GLsizei* length, GLchar* source) {
     LOG()
-    auto it = shader_original_sources.find(shader);
-    if (it == shader_original_sources.end()) {
-        GLES.glGetShaderSource(shader, bufSize, length, source);
-        CHECK_GL_ERROR
-        return;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(shader_original_sources_mutex);
+        auto it = shader_original_sources.find(shader);
+        if (it != shader_original_sources.end()) {
+            found = true;
+            if (bufSize == 0 || (bufSize > 0 && source == nullptr)) {
+                if (length != nullptr) *length = 0;
+                return;
+            }
+            if (bufSize > 0) {
+                const std::string& orig = it->second;
+                const size_t copy_len = std::min(orig.size(), static_cast<size_t>(bufSize - 1));
+                if (copy_len > 0) {
+                    memcpy(source, orig.data(), copy_len);
+                }
+                source[copy_len] = '\0';
+                if (length != nullptr) {
+                    *length = static_cast<GLsizei>(copy_len);
+                }
+                return;
+            }
+        }
     }
-    if (bufSize < 0) {
+    if (found) {
         mg_set_gl_error(GL_INVALID_VALUE);
         return;
     }
-    if (bufSize == 0 || source == nullptr) {
-        if (length != nullptr) *length = 0;
-        return;
-    }
-    const std::string& orig = it->second;
-    const size_t copy_len = std::min(orig.size(), static_cast<size_t>(bufSize - 1));
-    if (copy_len > 0) {
-        memcpy(source, orig.data(), copy_len);
-    }
-    source[copy_len] = '\0';
-    if (length != nullptr) {
-        *length = static_cast<GLsizei>(copy_len);
-    }
+    GLES.glGetShaderSource(shader, bufSize, length, source);
+    CHECK_GL_ERROR
 }
 
 void glDeleteShader(GLuint shader) {
     LOG()
     if (shader != 0) {
-        shader_original_sources.erase(shader);
+        {
+            std::lock_guard<std::mutex> lock(shader_original_sources_mutex);
+            shader_original_sources.erase(shader);
+        }
         shader_uniform_defaults.erase(shader);
         shader_map_is_sampler_buffer_emulated.erase(shader);
     }
