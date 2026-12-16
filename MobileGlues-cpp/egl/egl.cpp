@@ -263,7 +263,7 @@ namespace {
             return value == kVirtualDesktopProfileMask;
         case EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY:
         case EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_EXT:
-            return value == EGL_NO_RESET_NOTIFICATION;
+            return value == EGL_NO_RESET_NOTIFICATION || value == EGL_LOSE_CONTEXT_ON_RESET;
         case EGL_CONTEXT_OPENGL_DEBUG:
         case EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE:
         case EGL_CONTEXT_OPENGL_NO_ERROR_KHR:
@@ -300,6 +300,8 @@ namespace {
         EGLint requested_minor = defaultDesktopMinorVersion();
         bool saw_major_version = false;
         bool saw_minor_version = false;
+        bool saw_profile_mask = false;
+        EGLint requested_profile_mask = kVirtualDesktopProfileMask;
         std::vector<EGLint> rewritten;
         rewritten.reserve(backend_attributes->size() + 3);
 
@@ -326,6 +328,19 @@ namespace {
                 }
                 requested_minor = value;
                 saw_minor_version = true;
+                continue;
+            }
+            // Per EGL 1.5 §3.7.1.1 / EGL_KHR_create_context, EGL_CONTEXT_OPENGL_PROFILE_MASK is
+            // only meaningful for OpenGL >= 3.2 and MUST be ignored for versions < 3.2 (e.g.,
+            // Qt6's default 2.0 QOpenGLContext probe sets COMPATIBILITY_PROFILE_BIT). Validate
+            // after version attributes have been resolved.
+            if (attribute == EGL_CONTEXT_OPENGL_PROFILE_MASK) {
+                if (saw_profile_mask) {
+                    *error = EGL_BAD_ATTRIBUTE;
+                    return false;
+                }
+                requested_profile_mask = value;
+                saw_profile_mask = true;
                 continue;
             }
             // Translated into GL bits here, not stored raw. The two encodings
@@ -371,6 +386,11 @@ namespace {
         // default customGLVersion of 4.0 and could not create a context at all.
         const EGLint configured = defaultDesktopMajorVersion() * 100 + defaultDesktopMinorVersion() * 10;
         const EGLint requested = requested_major * 100 + requested_minor * 10;
+        if (saw_major_version && requested >= 320 && saw_profile_mask &&
+            !supportsDesktopContextAttribute(EGL_CONTEXT_OPENGL_PROFILE_MASK, requested_profile_mask)) {
+            *error = EGL_BAD_MATCH;
+            return false;
+        }
         if (requested > configured) {
             LOG_W_FORCE("eglCreateContext: %d.%d was requested but customGLVersion is %d.%d", requested_major,
                         requested_minor, defaultDesktopMajorVersion(), defaultDesktopMinorVersion())
