@@ -32,6 +32,12 @@ void glClearDepth(GLclampd depth) {
     CHECK_GL_ERROR
 }
 
+void glDepthRange(GLclampd near_val, GLclampd far_val) {
+    LOG()
+    GLES.glDepthRangef(static_cast<GLfloat>(near_val), static_cast<GLfloat>(far_val));
+    CHECK_GL_ERROR
+}
+
 // The program, VAO and VBO belong to the context that created them. They used to
 // be three process-wide names behind an `if (program) return;` guard, so once the
 // application destroyed and recreated its EGL context the guard still saw

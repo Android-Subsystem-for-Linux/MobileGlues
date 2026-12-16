@@ -45,7 +45,8 @@ static void fake_getintegerv(GLenum pname, GLint* v) {
     *v = (pname == GL_MAX_COLOR_ATTACHMENTS || pname == GL_MAX_DRAW_BUFFERS) ? 8 : 0;
 }
 static void fake_deletefb(GLsizei, const GLuint*) {}
-static void fake_readbuffer(GLenum) {}
+static GLenum last_read_buf = 0;
+static void fake_readbuffer(GLenum src) { last_read_buf = src; }
 static GLenum fake_checkfb(GLenum) { return GL_FRAMEBUFFER_COMPLETE; }
 static GLenum fake_geterror() { return GL_NO_ERROR; }
 static void fake_blit(GLint,GLint,GLint,GLint,GLint,GLint,GLint,GLint,GLbitfield,GLenum) {}
@@ -141,6 +142,20 @@ int main() {
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, 555);
     { GLenum b[] = {GL_COLOR_ATTACHMENT0}; glDrawBuffers(1, b); }
     expect("recycled name did not inherit colortex0", physical[0], 555);
+
+    printf("9. default framebuffer maps desktop GL_BACK_LEFT/GL_FRONT_LEFT to GL_BACK\n");
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    {
+        GLenum b[] = {GL_BACK_LEFT};
+        glDrawBuffers(1, b);
+    }
+    expect("FBO 0 glDrawBuffers(GL_BACK_LEFT) -> GL_BACK", draw_list.empty() ? 0 : draw_list[0], GL_BACK);
+    glDrawBuffer(GL_FRONT_LEFT);
+    expect("FBO 0 glDrawBuffer(GL_FRONT_LEFT) -> GL_BACK", draw_list.empty() ? 0 : draw_list[0], GL_BACK);
+    glDrawBuffer(GL_NONE);
+    expect("FBO 0 glDrawBuffer(GL_NONE) -> GL_NONE", draw_list.empty() ? 0 : draw_list[0], GL_NONE);
+    glReadBuffer(GL_BACK_LEFT);
+    expect("FBO 0 glReadBuffer(GL_BACK_LEFT) -> GL_BACK", last_read_buf, GL_BACK);
 
     printf("\n%s (%d failures)\n", fails ? "FAILED" : "all checks passed", fails);
     return fails != 0;
