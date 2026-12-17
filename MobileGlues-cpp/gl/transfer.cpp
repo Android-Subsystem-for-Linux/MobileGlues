@@ -254,7 +254,23 @@ mg_unpack_state_t current_unpack_state() {
     return st;
 }
 
+thread_local unsigned long long g_pack_ctx = ~0ull;
+
 } // namespace
+
+mg_pixel_pack_state_t mg_current_pixel_pack_state() {
+    const unsigned long long ctx = g_current_ctx ? g_current_ctx->id : 0;
+    mg_pixel_pack_state_t st;
+    if (ctx == g_pack_ctx && mg_pixel_pack_state(&st)) return st;
+
+    GLES.glGetIntegerv(GL_PACK_ALIGNMENT, &st.alignment);
+    GLES.glGetIntegerv(GL_PACK_ROW_LENGTH, &st.row_length);
+    GLES.glGetIntegerv(GL_PACK_SKIP_ROWS, &st.skip_rows);
+    GLES.glGetIntegerv(GL_PACK_SKIP_PIXELS, &st.skip_pixels);
+    mg_pixel_pack_state_adopt(st);
+    g_pack_ctx = ctx;
+    return st;
+}
 
 bool mg_upload_has_data(const void* pixels) {
     if (pixels != nullptr) return true;
@@ -649,27 +665,27 @@ bool mg_transfer_readback(GLint x, GLint y, GLsizei width, GLsizei height, GLenu
     if (!rule) return false;
     if (width <= 0 || height <= 0) return true; // ours, and nothing to do
 
-    GLint pbo = 0, align = 4, row_len = 0, skip_rows = 0, skip_px = 0;
-    GLES.glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pbo);
-    GLES.glGetIntegerv(GL_PACK_ALIGNMENT, &align);
-    GLES.glGetIntegerv(GL_PACK_ROW_LENGTH, &row_len);
-    GLES.glGetIntegerv(GL_PACK_SKIP_ROWS, &skip_rows);
-    GLES.glGetIntegerv(GL_PACK_SKIP_PIXELS, &skip_px);
+    const GLint pbo = static_cast<GLint>(mg_driver_bound_buffer(GL_PIXEL_PACK_BUFFER));
+    const mg_pixel_pack_state_t pack = mg_current_pixel_pack_state();
+    const GLint align = pack.alignment;
+    const GLint row_len = pack.row_length;
+    const GLint skip_rows = pack.skip_rows;
+    const GLint skip_px = pack.skip_pixels;
 
     // Read tight RGBA into scratch, with the pack state and PBO out of the way.
     scratch().resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
     if (pbo != 0) GLES.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-    GLES.glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    GLES.glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-    GLES.glPixelStorei(GL_PACK_SKIP_ROWS, 0);
-    GLES.glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+    if (align != 1) GLES.glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    if (row_len != 0) GLES.glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    if (skip_rows != 0) GLES.glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+    if (skip_px != 0) GLES.glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
     mg_tr_drain();
     GLES.glReadPixels(x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, scratch().data());
     const GLenum read_err = mg_tr_check();
-    GLES.glPixelStorei(GL_PACK_ALIGNMENT, align);
-    GLES.glPixelStorei(GL_PACK_ROW_LENGTH, row_len);
-    GLES.glPixelStorei(GL_PACK_SKIP_ROWS, skip_rows);
-    GLES.glPixelStorei(GL_PACK_SKIP_PIXELS, skip_px);
+    if (align != 1) GLES.glPixelStorei(GL_PACK_ALIGNMENT, align);
+    if (row_len != 0) GLES.glPixelStorei(GL_PACK_ROW_LENGTH, row_len);
+    if (skip_rows != 0) GLES.glPixelStorei(GL_PACK_SKIP_ROWS, skip_rows);
+    if (skip_px != 0) GLES.glPixelStorei(GL_PACK_SKIP_PIXELS, skip_px);
     if (read_err != GL_NO_ERROR) {
         // Not every read buffer hands itself back as RGBA8. The scratch still holds
         // the previous transfer's bytes, and encoding those would give the

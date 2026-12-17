@@ -80,5 +80,18 @@ struct mg_unpack_state_t {
 bool mg_unpack_state(mg_unpack_state_t* out);
 void mg_unpack_state_adopt(const mg_unpack_state_t& values);
 
+// Mirror of the GLES-native pack pixel-store parameters, analogous to
+// mg_unpack_state_t above, so readback conversions avoid four synchronous
+// glGetIntegerv round trips per glReadPixels.
+struct mg_pixel_pack_state_t {
+    GLint alignment = 4;   // GL_PACK_ALIGNMENT
+    GLint row_length = 0;  // GL_PACK_ROW_LENGTH
+    GLint skip_rows = 0;   // GL_PACK_SKIP_ROWS
+    GLint skip_pixels = 0; // GL_PACK_SKIP_PIXELS
+};
+
+bool mg_pixel_pack_state(mg_pixel_pack_state_t* out);
+void mg_pixel_pack_state_adopt(const mg_pixel_pack_state_t& values);
+
 
 #endif // MOBILEGLUES_PIXEL_H

@@ -839,6 +839,16 @@ void glTexParameterf(GLenum target, GLenum pname, GLfloat param) {
     auto& __bindingSlot = __currentUnit.GetBindingSlot(targetR);                                                       \
     auto tex = __bindingSlot.GetBoundObject()
 
+static GLint mg_cached_max_texture_size() {
+    static GLint cached = 0;
+    if (cached <= 0) {
+        GLint max_size = 4096;
+        GLES.glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
+        if (max_size > 0) cached = max_size;
+    }
+    return cached > 0 ? cached : 4096;
+}
+
 void glTexImage1D(GLenum target, GLint level, GLint internalFormat, GLsizei width, GLint border, GLenum format,
                   GLenum type, const GLvoid* pixels) {
     LOG()
@@ -856,8 +866,7 @@ void glTexImage1D(GLenum target, GLint level, GLint internalFormat, GLsizei widt
 
     GLenum rtarget = map_tex_target(target);
     if (rtarget == GL_PROXY_TEXTURE_1D) {
-        int max1 = 4096;
-        GLES.glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max1);
+        int max1 = mg_cached_max_texture_size();
         set_gl_state_proxy_width(((width << level) > max1) ? 0 : width);
         set_gl_state_proxy_intformat(internalFormat);
         return;
@@ -923,8 +932,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalFormat, GLsizei widt
           border, glEnumToString(format), glEnumToString(type), pixels)
     GLenum rtarget = map_tex_target(target);
     if (rtarget == GL_PROXY_TEXTURE_2D) {
-        int max1 = 4096;
-        GLES.glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max1);
+        int max1 = mg_cached_max_texture_size();
         set_gl_state_proxy_width(((width << level) > max1) ? 0 : width);
         set_gl_state_proxy_height(((height << level) > max1) ? 0 : height);
         set_gl_state_proxy_intformat(internalFormat);
@@ -980,8 +988,7 @@ void glTexImage3D(GLenum target, GLint level, GLint internalFormat, GLsizei widt
     }
     GLenum rtarget = map_tex_target(target);
     if (rtarget == GL_PROXY_TEXTURE_3D) {
-        int max1 = 4096;
-        GLES.glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max1);
+        int max1 = mg_cached_max_texture_size();
         set_gl_state_proxy_width(((width << level) > max1) ? 0 : width);
         set_gl_state_proxy_height(((height << level) > max1) ? 0 : height);
         // set_gl_state_proxy_depth(((depth << level) > max1) ? 0 : depth);
@@ -1177,10 +1184,18 @@ void glCopyTexImage2D(GLenum target, GLint level, GLenum internalFormat, GLint x
     // The query is still worth asking for the one case it was protecting: an
     // application re-copying into a level that is already a depth texture needs
     // the blit path, and glCopyTexImage2D cannot reach it from a colour enum.
-    GLint existingInternalFormat = 0;
-    GLES.glGetTexLevelParameteriv(target, level, GL_TEXTURE_INTERNAL_FORMAT, &existingInternalFormat);
-    if (!is_depth_format(internalFormat) && is_depth_format((GLenum)existingInternalFormat)) {
-        internalFormat = (GLenum)existingInternalFormat;
+    if (!is_depth_format(internalFormat)) {
+        GLint existingInternalFormat = 0;
+        TextureObject* copy_dst =
+            ConvertGLEnumToTextureTarget(target) != TextureTarget::UNKNWON ? mgGetTexObjectByTarget(target) : nullptr;
+        if (copy_dst && copy_dst->internal_format != 0) {
+            existingInternalFormat = static_cast<GLint>(copy_dst->internal_format);
+        } else {
+            GLES.glGetTexLevelParameteriv(target, level, GL_TEXTURE_INTERNAL_FORMAT, &existingInternalFormat);
+        }
+        if (is_depth_format((GLenum)existingInternalFormat)) {
+            internalFormat = (GLenum)existingInternalFormat;
+        }
     }
 
     LOG_D("glCopyTexImage2D, target: %d, level: %d, internalFormat: %d, x: %d, "

@@ -35,6 +35,29 @@ UnorderedMap<GLuint, std::vector<uniform_default_t>> shader_uniform_defaults;
 static std::mutex shader_original_sources_mutex;
 static UnorderedMap<GLuint, std::string> shader_original_sources;
 
+// Cached shader type populated in glCreateShader so glShaderSource and
+// glAttachShader do not pay a synchronous GLES.glGetShaderiv(GL_SHADER_TYPE)
+// round trip for every shader.
+static std::mutex shader_types_mutex;
+static UnorderedMap<GLuint, GLenum> shader_types;
+
+GLenum mg_get_shader_type(GLuint shader) {
+    if (shader != 0) {
+        std::lock_guard<std::mutex> lock(shader_types_mutex);
+        auto it = shader_types.find(shader);
+        if (it != shader_types.end()) {
+            return it->second;
+        }
+    }
+    GLint type = 0;
+    GLES.glGetShaderiv(shader, GL_SHADER_TYPE, &type);
+    if (shader != 0 && type != 0) {
+        std::lock_guard<std::mutex> lock(shader_types_mutex);
+        shader_types[shader] = static_cast<GLenum>(type);
+    }
+    return static_cast<GLenum>(type);
+}
+
 bool can_run_essl3(unsigned int esversion, const char* glsl) {
     if (strncmp(glsl, "#version 100", 12) == 0) {
         return true;
@@ -97,8 +120,7 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string, c
         int glsl_version = getGLSLVersion(glsl_src.c_str());
         LOG_D("[INFO] [Shader] Shader source: ")
         LOG_D("%s", glsl_src.c_str())
-        GLint shaderType;
-        GLES.glGetShaderiv(shader, GL_SHADER_TYPE, &shaderType);
+        GLenum shaderType = mg_get_shader_type(shader);
         int return_code = 0;
         std::vector<uniform_default_t> uniform_defaults;
         essl_src = GLSLtoGLSLES(glsl_src.c_str(), shaderType, hardware->es_version, glsl_version, return_code,
@@ -201,6 +223,10 @@ void glDeleteShader(GLuint shader) {
             std::lock_guard<std::mutex> lock(shader_original_sources_mutex);
             shader_original_sources.erase(shader);
         }
+        {
+            std::lock_guard<std::mutex> lock(shader_types_mutex);
+            shader_types.erase(shader);
+        }
         shader_uniform_defaults.erase(shader);
         shader_map_is_sampler_buffer_emulated.erase(shader);
     }
@@ -224,7 +250,13 @@ GLuint glCreateShader(GLenum shaderType) {
     LOG()
     LOG_D("glCreateShader(%s)", glEnumToString(shaderType))
     GLuint shader = GLES.glCreateShader(shaderType);
-    if (shader != 0 && hardware->emulate_texture_buffer) shader_map_is_sampler_buffer_emulated[shader] = false;
+    if (shader != 0) {
+        {
+            std::lock_guard<std::mutex> lock(shader_types_mutex);
+            shader_types[shader] = shaderType;
+        }
+        if (hardware->emulate_texture_buffer) shader_map_is_sampler_buffer_emulated[shader] = false;
+    }
     CHECK_GL_ERROR
     return shader;
 }

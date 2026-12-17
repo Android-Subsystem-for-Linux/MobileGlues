@@ -251,6 +251,47 @@ void unpack_mirror_record(GLenum pname, GLint param) {
     }
     *slot = param;
 }
+
+struct pack_mirror_t {
+    mg_pixel_pack_state_t values;
+    const gl_state_s* owner = nullptr;
+    bool valid = false;
+};
+
+thread_local pack_mirror_t g_pack_mirror;
+
+GLint* pack_mirror_slot(mg_pixel_pack_state_t& v, GLenum pname) {
+    switch (pname) {
+    case GL_PACK_ALIGNMENT:
+        return &v.alignment;
+    case GL_PACK_ROW_LENGTH:
+        return &v.row_length;
+    case GL_PACK_SKIP_ROWS:
+        return &v.skip_rows;
+    case GL_PACK_SKIP_PIXELS:
+        return &v.skip_pixels;
+    default:
+        return nullptr;
+    }
+}
+
+void pack_mirror_record(GLenum pname, GLint param) {
+    GLint* slot = pack_mirror_slot(g_pack_mirror.values, pname);
+    if (slot == nullptr) return;
+
+    if (g_pack_mirror.owner != gl_state) {
+        g_pack_mirror.owner = gl_state;
+        g_pack_mirror.valid = false;
+    }
+    if (!g_pack_mirror.valid) return;
+
+    if (pname == GL_PACK_ALIGNMENT) {
+        if (param != 1 && param != 2 && param != 4 && param != 8) return;
+    } else if (param < 0) {
+        return;
+    }
+    *slot = param;
+}
 } // namespace
 
 bool mg_unpack_state(mg_unpack_state_t* out) {
@@ -265,11 +306,24 @@ void mg_unpack_state_adopt(const mg_unpack_state_t& values) {
     g_unpack_mirror.valid = true;
 }
 
+bool mg_pixel_pack_state(mg_pixel_pack_state_t* out) {
+    if (!g_pack_mirror.valid || g_pack_mirror.owner != gl_state) return false;
+    if (out != nullptr) *out = g_pack_mirror.values;
+    return true;
+}
+
+void mg_pixel_pack_state_adopt(const mg_pixel_pack_state_t& values) {
+    g_pack_mirror.values = values;
+    g_pack_mirror.owner = gl_state;
+    g_pack_mirror.valid = true;
+}
+
 bool mg_pixel_store_set(GLenum pname, GLint param) {
     // Every pname passes through here, including the ones that go on to the
-    // driver, which is what makes this the one place the unpack mirror can be
-    // kept from.
+    // driver, which is what makes this the one place the unpack/pack mirrors
+    // can be kept from.
     unpack_mirror_record(pname, param);
+    pack_mirror_record(pname, param);
 
     GLint* slot = desktop_pixel_store_slot(pname);
     if (slot == nullptr) return false;

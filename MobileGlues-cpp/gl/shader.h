@@ -28,6 +28,8 @@ extern "C"
 {
 #endif
 
+    GLenum mg_get_shader_type(GLuint shader);
+
     GLAPI GLAPIENTRY void glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string,
                                          const GLint* length);
 

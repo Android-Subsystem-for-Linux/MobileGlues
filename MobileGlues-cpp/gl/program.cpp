@@ -11,9 +11,12 @@
 #include "log.h"
 #include "shader.h"
 #include "program.h"
-#include <regex>
+#include <algorithm>
 #include <cstring>
 #include <iostream>
+#include <mutex>
+#include <regex>
+#include <vector>
 #include "../config/settings.h"
 #include "drawing.h"
 #include "glsl/uniform_defaults.h"
@@ -31,6 +34,12 @@ enum class ShouldGenerateFSState : int {
 };
 
 UnorderedMap<GLuint, ShouldGenerateFSState> program_map_should_generate_fs;
+
+// Attached shaders per program so apply_uniform_defaults can skip synchronous
+// glGetProgramiv / glGetAttachedShaders queries when no attached shader has
+// stripped desktop uniform initialisers.
+static std::mutex program_attached_shaders_mutex;
+static UnorderedMap<GLuint, std::vector<GLuint>> program_attached_shaders;
 
 std::string updateLayoutLocation(const std::string& esslSource, GLuint color, const char* name) {
     const std::string& shaderCode = esslSource;
@@ -211,17 +220,44 @@ static void set_uniform_default(GLint location, const uniform_default_t& d) {
 // back through the driver directly: this layer's own tracking is not touched.
 static void apply_uniform_defaults(GLuint program) {
     if (shader_uniform_defaults.empty()) return;
+
+    std::vector<GLuint> attached_shaders;
+    bool tracked = false;
+    {
+        std::lock_guard<std::mutex> lock(program_attached_shaders_mutex);
+        auto it = program_attached_shaders.find(program);
+        if (it != program_attached_shaders.end()) {
+            tracked = true;
+            attached_shaders = it->second;
+        }
+    }
+
+    if (tracked) {
+        bool any_defaults = false;
+        for (GLuint shader : attached_shaders) {
+            const auto it = shader_uniform_defaults.find(shader);
+            if (it != shader_uniform_defaults.end() && !it->second.empty()) {
+                any_defaults = true;
+                break;
+            }
+        }
+        if (!any_defaults) return;
+    }
+
     GLint linked = 0;
     GLES.glGetProgramiv(program, GL_LINK_STATUS, &linked);
     if (!linked) return;
 
-    GLuint shaders[8] = {};
-    GLsizei attached = 0;
-    GLES.glGetAttachedShaders(program, 8, &attached, shaders);
+    if (!tracked) {
+        GLuint shaders[8] = {};
+        GLsizei attached = 0;
+        GLES.glGetAttachedShaders(program, 8, &attached, shaders);
+        attached_shaders.assign(shaders, shaders + attached);
+    }
 
     GLint previous = -1;
-    for (GLsizei s = 0; s < attached; ++s) {
-        const auto it = shader_uniform_defaults.find(shaders[s]);
+    for (GLuint shader : attached_shaders) {
+        const auto it = shader_uniform_defaults.find(shader);
         if (it == shader_uniform_defaults.end() || it->second.empty()) continue;
         if (previous < 0) {
             GLES.glGetIntegerv(GL_CURRENT_PROGRAM, &previous);
@@ -334,8 +370,7 @@ void glAttachShader(GLuint program, GLuint shader) {
     if (hardware->emulate_texture_buffer && shader_map_is_sampler_buffer_emulated[shader])
         program_map_is_sampler_buffer_emulated[program] = true;
 
-    GLint type = 0;
-    GLES.glGetShaderiv(shader, GL_SHADER_TYPE, &type);
+    const GLenum type = mg_get_shader_type(shader);
     auto& should_gen_fs_map = program_map_should_generate_fs;
     if (type == GL_FRAGMENT_SHADER) {
         should_gen_fs_map[program] = ShouldGenerateFSState::Never;
@@ -346,7 +381,30 @@ void glAttachShader(GLuint program, GLuint shader) {
         }
     }
 
+    if (program != 0 && shader != 0) {
+        std::lock_guard<std::mutex> lock(program_attached_shaders_mutex);
+        auto& shaders = program_attached_shaders[program];
+        if (std::find(shaders.begin(), shaders.end(), shader) == shaders.end()) {
+            shaders.push_back(shader);
+        }
+    }
+
     GLES.glAttachShader(program, shader);
+    CHECK_GL_ERROR
+}
+
+void glDetachShader(GLuint program, GLuint shader) {
+    LOG()
+    LOG_D("glDetachShader(%u, %u)", program, shader)
+    if (program != 0 && shader != 0) {
+        std::lock_guard<std::mutex> lock(program_attached_shaders_mutex);
+        auto it = program_attached_shaders.find(program);
+        if (it != program_attached_shaders.end()) {
+            auto& shaders = it->second;
+            shaders.erase(std::remove(shaders.begin(), shaders.end(), shader), shaders.end());
+        }
+    }
+    GLES.glDetachShader(program, shader);
     CHECK_GL_ERROR
 }
 
@@ -356,17 +414,44 @@ GLuint glCreateProgram() {
     LOG()
     LOG_D("glCreateProgram")
     GLuint program = GLES.glCreateProgram();
-    if (hardware->emulate_texture_buffer) {
-        program_map_is_sampler_buffer_emulated[program] = false;
-        if (g_samplerCacheForSamplerBuffer.find(program) != g_samplerCacheForSamplerBuffer.end()) {
-            g_samplerCacheForSamplerBuffer.erase(program);
+    if (program != 0) {
+        {
+            std::lock_guard<std::mutex> lock(program_attached_shaders_mutex);
+            program_attached_shaders[program].clear();
         }
+        if (hardware->emulate_texture_buffer) {
+            program_map_is_sampler_buffer_emulated[program] = false;
+            if (g_samplerCacheForSamplerBuffer.find(program) != g_samplerCacheForSamplerBuffer.end()) {
+                g_samplerCacheForSamplerBuffer.erase(program);
+            }
+        }
+        program_map_should_generate_fs[program] = ShouldGenerateFSState::Unknown;
     }
-    program_map_should_generate_fs[program] = ShouldGenerateFSState::Unknown;
 
     CHECK_GL_ERROR
     return program;
 }
+
+void glDeleteProgram(GLuint program) {
+    LOG()
+    LOG_D("glDeleteProgram(%u)", program)
+    if (program != 0) {
+        {
+            std::lock_guard<std::mutex> lock(program_attached_shaders_mutex);
+            program_attached_shaders.erase(program);
+        }
+        program_map_should_generate_fs.erase(program);
+    }
+    GLES.glDeleteProgram(program);
+    CHECK_GL_ERROR
+}
+
+#ifndef __APPLE__
+extern "C" {
+GLAPI GLAPIENTRY void glDeleteProgramARB(GLuint program) __attribute__((alias("glDeleteProgram")));
+GLAPI GLAPIENTRY void glDetachShaderARB(GLuint program, GLuint shader) __attribute__((alias("glDetachShader")));
+}
+#endif
 
 // GL 3.1's name-only half of the active-uniform query, on top of the ES call that
 // already returns the same string.

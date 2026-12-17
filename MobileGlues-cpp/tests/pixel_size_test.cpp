@@ -88,6 +88,20 @@ int main() {
     eq("align 3 (not pow2) passes",  (long)widthalign((uintptr_t)7, (uintptr_t)3), 7);
     eq("align 1 is identity",        (long)widthalign((uintptr_t)7, (uintptr_t)1), 7);
 
+    printf("pack pixel-store mirror\n");
+    mg_pixel_pack_state_t pack{};
+    eq("pack mirror invalid initially", mg_pixel_pack_state(&pack), 0);
+    mg_pixel_pack_state_adopt(mg_pixel_pack_state_t{4, 0, 0, 0});
+    eq("pack mirror valid after adopt", mg_pixel_pack_state(&pack), 1);
+    eq("pack mirror updates alignment", mg_pixel_store_set(GL_PACK_ALIGNMENT, 1), 0);
+    eq("pack mirror updates row length", mg_pixel_store_set(GL_PACK_ROW_LENGTH, 64), 0);
+    eq("pack mirror ignores bad alignment", mg_pixel_store_set(GL_PACK_ALIGNMENT, 3), 0);
+    eq("pack mirror ignores negative skip", mg_pixel_store_set(GL_PACK_SKIP_ROWS, -1), 0);
+    eq("pack mirror reads back", mg_pixel_pack_state(&pack), 1);
+    eq("pack mirror alignment == 1", pack.alignment, 1);
+    eq("pack mirror row_length == 64", pack.row_length, 64);
+    eq("pack mirror skip_rows == 0", pack.skip_rows, 0);
+
     printf("\n%s (%d failures)\n", fails ? "FAILED" : "all checks passed", fails);
     return fails != 0;
 }

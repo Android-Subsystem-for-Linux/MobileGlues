@@ -375,9 +375,13 @@ bool mg_enable_query_int(GLenum pname, GLint* out) {
     case GL_MAX_DRAW_BUFFERS: {
         // Clamped to what blend_indexed can hold, so glEnablei(GL_BLEND, i) is
         // never rejected for an index the application was told it could use.
-        GLint n = 0;
-        if (GLES.glGetIntegerv) GLES.glGetIntegerv(GL_MAX_DRAW_BUFFERS, &n);
-        if (n <= 0) n = 1;
+        static GLint cached = 0;
+        if (cached <= 0 && GLES.glGetIntegerv) {
+            GLint n = 0;
+            GLES.glGetIntegerv(GL_MAX_DRAW_BUFFERS, &n);
+            if (n > 0) cached = n;
+        }
+        GLint n = cached > 0 ? cached : 1;
         *out = n > MG_MAX_DRAW_BUFFERS ? MG_MAX_DRAW_BUFFERS : n;
         return true;
     }

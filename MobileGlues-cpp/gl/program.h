@@ -20,7 +20,9 @@ extern "C"
     GLAPI GLAPIENTRY void glGetProgramiv(GLuint program, GLenum pname, GLint* params);
     GLAPI GLAPIENTRY void glUseProgram(GLuint program);
     GLAPI GLAPIENTRY GLuint glCreateProgram();
+    GLAPI GLAPIENTRY void glDeleteProgram(GLuint program);
     GLAPI GLAPIENTRY void glAttachShader(GLuint program, GLuint shader);
+    GLAPI GLAPIENTRY void glDetachShader(GLuint program, GLuint shader);
     GLAPI GLAPIENTRY GLuint glCreateShader(GLenum shaderType);
     GLAPI GLAPIENTRY void glGetActiveUniformName(GLuint program, GLuint uniformIndex, GLsizei bufSize, GLsizei* length,
                                                  GLchar* uniformName);
