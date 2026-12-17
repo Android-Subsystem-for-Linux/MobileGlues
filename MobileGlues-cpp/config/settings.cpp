@@ -63,9 +63,15 @@ void init_settings() {
         customGLVersionInt = 0;
     }
 
-    size_t maxGlslCacheSize = 0;
-    if (config_get_int("maxGlslCacheSize") > 0) {
-        maxGlslCacheSize = success ? config_get_int("maxGlslCacheSize") * 1024 * 1024 : 0;
+    constexpr size_t kDefaultGlslCacheSizeBytes = 32ULL * 1024 * 1024;
+    size_t maxGlslCacheSize = kDefaultGlslCacheSizeBytes;
+    if (success) {
+        const int configuredCacheMb = config_get_int("maxGlslCacheSize");
+        if (configuredCacheMb == 0) {
+            maxGlslCacheSize = 0;
+        } else if (configuredCacheMb > 0) {
+            maxGlslCacheSize = static_cast<size_t>(configuredCacheMb) * 1024ULL * 1024ULL;
+        }
     }
 
     // config_get_int returns -1 for a key that is absent, so a config.json written
@@ -131,7 +137,6 @@ void init_settings() {
         enableExtComputeShader = false;
         enableExtTimerQuery = true;
         enableExtDirectStateAccess = true;
-        maxGlslCacheSize = 0;
         angleDepthClearFixMode = AngleDepthClearFixMode::Disabled;
         fsr1Setting = FSR1_Quality_Preset::Disabled;
         hideMGEnvLevel = HideMGEnvLevel::Disabled;

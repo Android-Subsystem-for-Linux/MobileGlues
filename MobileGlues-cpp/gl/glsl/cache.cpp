@@ -11,6 +11,7 @@
 #include <ctime>
 #include <fstream>
 #include <string>
+#include <unistd.h>
 
 using namespace std;
 
@@ -166,8 +167,8 @@ size_t Cache::SHA256Hash::operator()(const array<uint8_t, 32>& key) const {
 // lock around cacheList that nothing in this class has today, and a background
 // writer racing an Android kill has the same failure window anyway.
 namespace {
-    constexpr int kPendingEntriesBeforeSave = 16;
-    constexpr int64_t kSaveIntervalNs = 5LL * 1000 * 1000 * 1000;
+    constexpr int kPendingEntriesBeforeSave = 4;
+    constexpr int64_t kSaveIntervalNs = 1LL * 1000 * 1000 * 1000;
 
     int64_t monotonic_now_ns() {
         // CLOCK_MONOTONIC, so a wall-clock jump -- which Android does hand out
@@ -345,7 +346,7 @@ void Cache::save() {
     // discarding every entry in it. rename(2) is atomic against this process
     // dying, which is the failure this cache has; it promises nothing about
     // power loss, which regenerable data does not need protecting from.
-    const string temp_path = string(glsl_cache_file_path) + ".new";
+    const string temp_path = string(glsl_cache_file_path) + ".new." + std::to_string(getpid());
     {
         ofstream file(temp_path, ios::binary);
         if (!file) return;
