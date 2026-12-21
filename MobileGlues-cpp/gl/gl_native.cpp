@@ -371,3 +371,30 @@ NATIVE_FUNCTION_HEAD(void, glGetSamplerParameterIuiv, GLuint sampler, GLenum pna
 //NATIVE_FUNCTION_HEAD(void, glTexBufferRange, GLenum target, GLenum internalformat, GLuint buffer, GLintptr offset, GLsizeiptr size) NATIVE_FUNCTION_END_NO_RETURN(void, glTexBufferRange, target,internalformat,buffer,offset,size)
 NATIVE_FUNCTION_HEAD(void, glTexStorage3DMultisample, GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth, GLboolean fixedsamplelocations) NATIVE_FUNCTION_END_NO_RETURN(void, glTexStorage3DMultisample, target,samples,internalformat,width,height,depth,fixedsamplelocations)
 //NATIVE_FUNCTION_HEAD(void*, glMapBufferRange, GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access) NATIVE_FUNCTION_END(void*, glMapBufferRange, target,offset,length,access)
+
+// GL_EXT_framebuffer_object aliases for passthrough FBO/RBO entry points.
+#ifndef __APPLE__
+extern "C" {
+GLAPI GLAPIENTRY GLboolean glIsRenderbufferEXT(GLuint renderbuffer) __attribute__((alias("glIsRenderbuffer")));
+GLAPI GLAPIENTRY void glBindRenderbufferEXT(GLenum target, GLuint renderbuffer) __attribute__((alias("glBindRenderbuffer")));
+GLAPI GLAPIENTRY void glDeleteRenderbuffersEXT(GLsizei n, const GLuint *renderbuffers) __attribute__((alias("glDeleteRenderbuffers")));
+GLAPI GLAPIENTRY void glGenRenderbuffersEXT(GLsizei n, GLuint *renderbuffers) __attribute__((alias("glGenRenderbuffers")));
+GLAPI GLAPIENTRY void glGetRenderbufferParameterivEXT(GLenum target, GLenum pname, GLint *params) __attribute__((alias("glGetRenderbufferParameteriv")));
+GLAPI GLAPIENTRY GLboolean glIsFramebufferEXT(GLuint framebuffer) __attribute__((alias("glIsFramebuffer")));
+GLAPI GLAPIENTRY void glGenFramebuffersEXT(GLsizei n, GLuint *framebuffers) __attribute__((alias("glGenFramebuffers")));
+GLAPI GLAPIENTRY void glGetFramebufferAttachmentParameterivEXT(GLenum target, GLenum attachment, GLenum pname, GLint *params) __attribute__((alias("glGetFramebufferAttachmentParameteriv")));
+GLAPI GLAPIENTRY void glGenerateMipmapEXT(GLenum target) __attribute__((alias("glGenerateMipmap")));
+}
+#else
+extern "C" {
+GLAPI GLAPIENTRY GLboolean glIsRenderbufferEXT(GLuint renderbuffer) { return glIsRenderbuffer(renderbuffer); }
+GLAPI GLAPIENTRY void glBindRenderbufferEXT(GLenum target, GLuint renderbuffer) { glBindRenderbuffer(target, renderbuffer); }
+GLAPI GLAPIENTRY void glDeleteRenderbuffersEXT(GLsizei n, const GLuint *renderbuffers) { glDeleteRenderbuffers(n, renderbuffers); }
+GLAPI GLAPIENTRY void glGenRenderbuffersEXT(GLsizei n, GLuint *renderbuffers) { glGenRenderbuffers(n, renderbuffers); }
+GLAPI GLAPIENTRY void glGetRenderbufferParameterivEXT(GLenum target, GLenum pname, GLint *params) { glGetRenderbufferParameteriv(target, pname, params); }
+GLAPI GLAPIENTRY GLboolean glIsFramebufferEXT(GLuint framebuffer) { return glIsFramebuffer(framebuffer); }
+GLAPI GLAPIENTRY void glGenFramebuffersEXT(GLsizei n, GLuint *framebuffers) { glGenFramebuffers(n, framebuffers); }
+GLAPI GLAPIENTRY void glGetFramebufferAttachmentParameterivEXT(GLenum target, GLenum attachment, GLenum pname, GLint *params) { glGetFramebufferAttachmentParameteriv(target, attachment, pname, params); }
+GLAPI GLAPIENTRY void glGenerateMipmapEXT(GLenum target) { glGenerateMipmap(target); }
+}
+#endif
