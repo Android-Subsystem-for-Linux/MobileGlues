@@ -286,7 +286,7 @@ void InitGLESCapabilities() {
           g_gles_caps.GL_EXT_depth_clamp, g_gles_caps.GL_EXT_sRGB_write_control, g_gles_caps.GL_NV_polygon_mode,
           g_gles_caps.GL_OES_sample_shading)
 
-    if (g_gles_caps.GL_EXT_buffer_storage) {
+    if (g_gles_caps.GL_EXT_buffer_storage && GLES.glBufferStorageEXT != nullptr) {
         AppendExtension("GL_ARB_buffer_storage");
     }
 
