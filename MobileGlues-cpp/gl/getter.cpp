@@ -6,6 +6,7 @@
 // End of Source File Header
 
 #include "getter.h"
+#include <atomic>
 #include "enable.h"
 #include "../egl/context.h"
 #include "buffer.h"
@@ -95,9 +96,18 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         }
         break;
     case GL_MAX_TEXTURE_IMAGE_UNITS: {
-        int es_params = 16;
-        GLES.glGetIntegerv(pname, &es_params);
-        CHECK_GL_ERROR(*params) = es_params * 2;
+        static std::atomic<GLint> cached_es_params{0};
+        GLint es_params = cached_es_params.load(std::memory_order_relaxed);
+        if (es_params <= 0) {
+            GLint queried = 0;
+            GLES.glGetIntegerv(pname, &queried);
+            CHECK_GL_ERROR
+            if (queried > 0) {
+                cached_es_params.store(queried, std::memory_order_relaxed);
+                es_params = queried;
+            }
+        }
+        (*params) = (es_params > 0 ? es_params : 16) * 2;
         // Why is the real GL_MAX_TEXTURE_IMAGE_UNITS bigger than what GLES.glGetIntegerv returns?
         break;
     }
@@ -108,11 +118,20 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         // the driver but dropped here, so a glBindTexture after one of them went
         // to the wrong unit with nothing reporting it. Promise only what
         // gl/texture.cpp can actually track.
-        int es_params = 32;
-        GLES.glGetIntegerv(pname, &es_params);
-        CHECK_GL_ERROR
+        static std::atomic<GLint> cached_es_params{0};
+        GLint es_params = cached_es_params.load(std::memory_order_relaxed);
+        if (es_params <= 0) {
+            GLint queried = 0;
+            GLES.glGetIntegerv(pname, &queried);
+            CHECK_GL_ERROR
+            if (queried > 0) {
+                cached_es_params.store(queried, std::memory_order_relaxed);
+                es_params = queried;
+            }
+        }
+        const int effective_es_params = es_params > 0 ? es_params : 32;
         const int tracked = mg_max_texture_units();
-        (*params) = es_params < tracked ? es_params : tracked;
+        (*params) = effective_es_params < tracked ? effective_es_params : tracked;
         break;
     }
     case GL_CONTEXT_FLAGS: {
@@ -182,9 +201,6 @@ void glGetIntegerv(GLenum pname, GLint* params) {
 
 GLenum glGetError() {
     LOG()
-    // Both are consumed whether or not they get reported: leaving either latched
-    // would hand it to a later, unrelated glGetError.
-    const GLenum backend = GLES.glGetError();
     const GLenum frontend = g_frontend_error;
     g_frontend_error = GL_NO_ERROR;
 
@@ -198,13 +214,20 @@ GLenum glGetError() {
     // gl/buffer.cpp's glMapBuffer asks glGetError and returns nullptr if it is
     // not clear, a branch that only stays dead because of this.
     //
-    // What the errors are still for is the log. Every path that raises one names
-    // itself right next to the call, so a quiet failure is diagnosable from a
-    // logcat even though the application will never be told.
-    const GLenum swallowed = frontend != GL_NO_ERROR ? frontend : backend;
-    if (swallowed != GL_NO_ERROR) {
-        LOG_W("glGetError -> %s, reported to the application as GL_NO_ERROR", glEnumToString(swallowed))
+    // Skip the synchronous backend glGetError() round trip when debug logging is
+    // compiled out: every internal path that actually inspects backend errors
+    // drains them explicitly before its own probe.
+#if !GLOBAL_DEBUG_FORCE_OFF
+    if (DEBUG || GLOBAL_DEBUG) {
+        const GLenum backend = GLES.glGetError();
+        const GLenum swallowed = frontend != GL_NO_ERROR ? frontend : backend;
+        if (swallowed != GL_NO_ERROR) {
+            LOG_W("glGetError -> %s, reported to the application as GL_NO_ERROR", glEnumToString(swallowed))
+        }
     }
+#else
+    (void)frontend;
+#endif
     return GL_NO_ERROR;
 }
 
