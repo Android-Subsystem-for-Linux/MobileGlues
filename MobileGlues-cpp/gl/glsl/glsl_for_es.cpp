@@ -14,10 +14,13 @@
 #include <fstream>
 #include "../log.h"
 #include "glslang/SPIRV/GlslangToSpv.h"
+#include <cctype>
 #include <string>
+#include <string_view>
 #include <regex>
 #include <strstream>
 #include <algorithm>
+#include <optional>
 #include <sstream>
 #include "cache.h"
 #include "reserved_identifiers.h"
@@ -572,14 +575,15 @@ std::string preprocess_glsl(const std::string& glsl, GLenum shaderType) {
     return ret;
 }
 
-static bool has_compatibility_profile(const std::string& glsl) {
+static bool has_compatibility_profile(const std::string& uncommented_glsl) {
     static const std::regex compat_pattern(R"(#version\s+\d{3}\s+compatibility\b)");
-    return std::regex_search(glsl, compat_pattern);
+    return std::regex_search(uncommented_glsl, compat_pattern);
 }
 
-static int get_or_add_glsl_version(std::string& glsl, bool& needs_legacy_lowering) {
-    int glsl_version = getGLSLVersion(glsl.c_str());
-    const bool is_compat = has_compatibility_profile(glsl);
+static int get_or_add_glsl_version(std::string& glsl, const std::string& uncommented_glsl,
+                                   bool& needs_legacy_lowering) {
+    int glsl_version = getGLSLVersion(uncommented_glsl.c_str());
+    const bool is_compat = has_compatibility_profile(uncommented_glsl);
     needs_legacy_lowering = (glsl_version == -1) || (glsl_version < 140) || is_compat;
     if (glsl_version == -1) {
         glsl_version = 330;
@@ -692,7 +696,7 @@ static bool spvc_ok(spvc_context context, spvc_result res, const char* what) {
 }
 
 static std::string spirv_to_essl(std::vector<unsigned int> spirv, uint essl_version, GLenum glsl_type,
-                                 bool strip_auto_io_locations, int& errc) {
+                                 bool strip_auto_input_locations, bool strip_auto_output_locations, int& errc) {
     spvc_parsed_ir ir = nullptr;
     spvc_compiler compiler_glsl = nullptr;
     spvc_compiler_options options = nullptr;
@@ -745,18 +749,23 @@ static std::string spirv_to_essl(std::vector<unsigned int> spirv, uint essl_vers
         errc = -1;
         return "";
     }
-    // Shaders without explicit layout(location = ...) rely on glBindAttribLocation
-    // and name-based varying linking. glslang's setAutoMapLocations() invents
-    // sequential locations required by SPIR-V, which in ESSL >= 3.10 would override
-    // glBindAttribLocation and mismatch varyings declared in different orders.
-    if (strip_auto_io_locations) {
+    // Shaders without explicit layout(location = ...) on a given IO direction
+    // rely on glBindAttribLocation and name-based varying linking. glslang's
+    // setAutoMapLocations() invents sequential locations required by SPIR-V,
+    // which in ESSL >= 3.10 would override glBindAttribLocation and mismatch
+    // varyings declared in different orders. Check input and output directions
+    // independently so an explicit `layout(location = 0) out vec4 fragColor` on
+    // a fragment shader does not stop stripping auto-mapped `in` locations when
+    // the paired vertex shader strips its `out` locations.
+    if (strip_auto_input_locations || (strip_auto_output_locations && glsl_type != GL_FRAGMENT_SHADER)) {
         spvc_resources resources = nullptr;
         if (spvc_ok(context, spvc_compiler_create_shader_resources(compiler_glsl, &resources),
                     "spvc_compiler_create_shader_resources") &&
             resources) {
             const spvc_reflected_resource* list = nullptr;
             size_t count = 0;
-            if (spvc_ok(context,
+            if (strip_auto_input_locations &&
+                spvc_ok(context,
                         spvc_resources_get_resource_list_for_type(resources, SPVC_RESOURCE_TYPE_STAGE_INPUT, &list,
                                                                   &count),
                         "spvc_resources_get_resource_list_for_type(STAGE_INPUT)")) {
@@ -764,7 +773,7 @@ static std::string spirv_to_essl(std::vector<unsigned int> spirv, uint essl_vers
                     spvc_compiler_unset_decoration(compiler_glsl, list[i].id, SpvDecorationLocation);
                 }
             }
-            if (glsl_type != GL_FRAGMENT_SHADER &&
+            if (strip_auto_output_locations && glsl_type != GL_FRAGMENT_SHADER &&
                 spvc_ok(context,
                         spvc_resources_get_resource_list_for_type(resources, SPVC_RESOURCE_TYPE_STAGE_OUTPUT, &list,
                                                                   &count),
@@ -786,40 +795,438 @@ static std::string spirv_to_essl(std::vector<unsigned int> spirv, uint essl_vers
     return essl;
 }
 
+static bool is_ident_char(unsigned char c) {
+    return std::isalnum(c) || c == '_';
+}
+
+static std::string strip_glsl_comments(std::string_view src) {
+    std::string out;
+    out.reserve(src.size());
+    const size_t n = src.size();
+    for (size_t i = 0; i < n;) {
+        if (i + 1 < n && src[i] == '/' && src[i + 1] == '/') {
+            i += 2;
+            while (i < n && src[i] != '\n') ++i;
+            out.push_back(' ');
+        } else if (i + 1 < n && src[i] == '/' && src[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/')) {
+                if (src[i] == '\n') out.push_back('\n');
+                ++i;
+            }
+            if (i + 1 < n) {
+                i += 2;
+            } else {
+                i = n;
+            }
+            out.push_back(' ');
+        } else {
+            out.push_back(src[i++]);
+        }
+    }
+    return out;
+}
+
 static bool has_identifier(const std::string& src, const char* ident) {
     const size_t n = strlen(ident);
     size_t pos = 0;
     while ((pos = src.find(ident, pos)) != std::string::npos) {
-        const bool left_ok =
-            (pos == 0) || !(std::isalnum(static_cast<unsigned char>(src[pos - 1])) || src[pos - 1] == '_');
-        const bool right_ok = (pos + n == src.size()) ||
-                              !(std::isalnum(static_cast<unsigned char>(src[pos + n])) || src[pos + n] == '_');
+        const bool left_ok = (pos == 0) || !is_ident_char(static_cast<unsigned char>(src[pos - 1]));
+        const bool right_ok = (pos + n == src.size()) || !is_ident_char(static_cast<unsigned char>(src[pos + n]));
         if (left_ok && right_ok) return true;
         pos += n;
     }
     return false;
 }
 
+static bool has_io_layout_location(const std::string& uncommented_src, bool want_input) {
+    const size_t n = uncommented_src.size();
+    bool at_line_start = true;
+    int brace_depth = 0;
+    int paren_depth = 0;
+    bool stmt_has_location = false;
+    bool stmt_has_in = false;
+    bool stmt_has_out = false;
+    bool stmt_is_non_io = false;
+
+    auto finish_stmt = [&]() -> bool {
+        const bool matched = stmt_has_location && !stmt_is_non_io && (want_input ? stmt_has_in : stmt_has_out);
+        stmt_has_location = false;
+        stmt_has_in = false;
+        stmt_has_out = false;
+        stmt_is_non_io = false;
+        return matched;
+    };
+
+    for (size_t i = 0; i < n;) {
+        const char c = uncommented_src[i];
+        if (c == '\n') {
+            at_line_start = true;
+            ++i;
+            continue;
+        }
+        if (at_line_start && c == '#') {
+            while (i < n && uncommented_src[i] != '\n') ++i;
+            continue;
+        }
+        if (!std::isspace(static_cast<unsigned char>(c))) {
+            at_line_start = false;
+        }
+
+        if (c == '{') {
+            if (brace_depth == 0 && finish_stmt()) return true;
+            ++brace_depth;
+            ++i;
+            continue;
+        }
+        if (c == '}') {
+            if (brace_depth > 0) --brace_depth;
+            if (brace_depth == 0) {
+                stmt_has_location = false;
+                stmt_has_in = false;
+                stmt_has_out = false;
+                stmt_is_non_io = false;
+            }
+            ++i;
+            continue;
+        }
+        if (brace_depth > 0) {
+            ++i;
+            continue;
+        }
+
+        if (c == ';') {
+            if (finish_stmt()) return true;
+            ++i;
+            continue;
+        }
+        if (c == '(') {
+            ++paren_depth;
+            ++i;
+            continue;
+        }
+        if (c == ')') {
+            if (paren_depth > 0) --paren_depth;
+            ++i;
+            continue;
+        }
+
+        if (paren_depth == 0 && (std::isalpha(static_cast<unsigned char>(c)) || c == '_')) {
+            const size_t start = i;
+            ++i;
+            while (i < n && is_ident_char(static_cast<unsigned char>(uncommented_src[i]))) ++i;
+            const std::string_view tok(uncommented_src.data() + start, i - start);
+            if (tok == "layout") {
+                size_t j = i;
+                while (j < n && std::isspace(static_cast<unsigned char>(uncommented_src[j]))) ++j;
+                if (j < n && uncommented_src[j] == '(') {
+                    int depth = 1;
+                    const size_t inner_start = ++j;
+                    while (j < n && depth > 0) {
+                        if (uncommented_src[j] == '(')
+                            ++depth;
+                        else if (uncommented_src[j] == ')')
+                            --depth;
+                        ++j;
+                    }
+                    const size_t inner_end = (depth == 0) ? (j - 1) : j;
+                    if (has_identifier(uncommented_src.substr(inner_start, inner_end - inner_start), "location")) {
+                        stmt_has_location = true;
+                    }
+                    i = j;
+                }
+            } else if (tok == "in") {
+                stmt_has_in = true;
+            } else if (tok == "out") {
+                stmt_has_out = true;
+            } else if (tok == "uniform" || tok == "buffer" || tok == "shared") {
+                stmt_is_non_io = true;
+            }
+            continue;
+        }
+        ++i;
+    }
+    return finish_stmt();
+}
+
+static std::string_view trim_sv(std::string_view s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    return s;
+}
+
+static std::optional<bool> eval_simple_pp_expr(std::string_view expr, int effective_version) {
+    expr = trim_sv(expr);
+    while (expr.size() >= 2 && expr.front() == '(' && expr.back() == ')') {
+        int depth = 0;
+        bool wraps = true;
+        for (size_t i = 0; i < expr.size(); ++i) {
+            if (expr[i] == '(') ++depth;
+            else if (expr[i] == ')') {
+                --depth;
+                if (depth == 0 && i + 1 < expr.size()) {
+                    wraps = false;
+                    break;
+                }
+            }
+        }
+        if (!wraps) break;
+        expr = trim_sv(expr.substr(1, expr.size() - 2));
+    }
+
+    if (expr == "0") return false;
+    if (expr == "1") return true;
+
+    auto parse_atom = [&](std::string_view s) -> std::optional<int> {
+        s = trim_sv(s);
+        if (s == "__VERSION__") return effective_version;
+        if (s.empty()) return std::nullopt;
+        int val = 0;
+        for (char ch : s) {
+            if (!std::isdigit(static_cast<unsigned char>(ch))) return std::nullopt;
+            if (val > 100000) return std::nullopt;
+            val = val * 10 + (ch - '0');
+        }
+        return val;
+    };
+
+    const char* ops[] = {"<=", ">=", "==", "!=", "<", ">"};
+    for (const char* op : ops) {
+        const size_t op_len = strlen(op);
+        const size_t pos = expr.find(op);
+        if (pos == std::string_view::npos) continue;
+        // Avoid matching `<` inside `<=` etc. (two-char ops are checked first, and
+        // reject anything with extra operator characters on either side).
+        const auto lhs = parse_atom(expr.substr(0, pos));
+        const auto rhs = parse_atom(expr.substr(pos + op_len));
+        if (!lhs.has_value() || !rhs.has_value()) return std::nullopt;
+        if (strcmp(op, "<=") == 0) return *lhs <= *rhs;
+        if (strcmp(op, ">=") == 0) return *lhs >= *rhs;
+        if (strcmp(op, "==") == 0) return *lhs == *rhs;
+        if (strcmp(op, "!=") == 0) return *lhs != *rhs;
+        if (strcmp(op, "<") == 0) return *lhs < *rhs;
+        if (strcmp(op, ">") == 0) return *lhs > *rhs;
+    }
+    return std::nullopt;
+}
+
+// Filters out lines inside provably inactive `#if 0` / `#if __VERSION__ < ...`
+// blocks while keeping unknown `#ifdef` / `#if` branches active conservatively.
+static std::string strip_inactive_version_branches(const std::string& uncommented_src, int effective_version) {
+    struct Branch {
+        bool parent_active;
+        bool known;
+        bool taken;
+        bool matched_any;
+    };
+    std::vector<Branch> stack;
+    auto is_active = [&]() -> bool {
+        if (stack.empty()) return true;
+        const Branch& top = stack.back();
+        return top.parent_active && (!top.known || top.taken);
+    };
+
+    std::string out;
+    out.reserve(uncommented_src.size());
+    const size_t n = uncommented_src.size();
+    size_t pos = 0;
+    while (pos < n) {
+        size_t eol = uncommented_src.find('\n', pos);
+        const size_t line_end = (eol == std::string::npos) ? n : eol;
+        const std::string_view raw_line(uncommented_src.data() + pos, line_end - pos);
+        const std::string_view trimmed = trim_sv(raw_line);
+        pos = (eol == std::string::npos) ? n : (eol + 1);
+
+        if (!trimmed.empty() && trimmed.front() == '#') {
+            std::string_view dir = trim_sv(trimmed.substr(1));
+            size_t kw_end = 0;
+            while (kw_end < dir.size() && std::isalpha(static_cast<unsigned char>(dir[kw_end]))) ++kw_end;
+            const std::string_view kw = dir.substr(0, kw_end);
+            const std::string_view rest = trim_sv(dir.substr(kw_end));
+
+            if (kw == "if") {
+                const bool parent = is_active();
+                const auto val = eval_simple_pp_expr(rest, effective_version);
+                if (val.has_value()) {
+                    stack.push_back({parent, true, *val, *val});
+                } else {
+                    stack.push_back({parent, false, true, false});
+                }
+                continue;
+            }
+            if (kw == "ifdef" || kw == "ifndef") {
+                stack.push_back({is_active(), false, true, false});
+                continue;
+            }
+            if (kw == "elif") {
+                if (!stack.empty()) {
+                    Branch& top = stack.back();
+                    if (top.known) {
+                        if (top.matched_any) {
+                            top.taken = false;
+                        } else {
+                            const auto val = eval_simple_pp_expr(rest, effective_version);
+                            if (val.has_value()) {
+                                top.taken = *val;
+                                if (*val) top.matched_any = true;
+                            } else {
+                                top.known = false;
+                                top.taken = true;
+                            }
+                        }
+                    } else {
+                        top.taken = true;
+                    }
+                }
+                continue;
+            }
+            if (kw == "else") {
+                if (!stack.empty()) {
+                    Branch& top = stack.back();
+                    if (top.known) {
+                        top.taken = !top.matched_any;
+                        top.matched_any = true;
+                    } else {
+                        top.taken = true;
+                    }
+                }
+                continue;
+            }
+            if (kw == "endif") {
+                if (!stack.empty()) stack.pop_back();
+                continue;
+            }
+        }
+
+        if (is_active()) {
+            out.append(raw_line);
+            out.push_back('\n');
+        }
+    }
+    return out;
+}
+
+// Returns true when a fragment shader already declares a non-builtin top-level
+// `out` variable (e.g. `out vec4 fragColor;`), so injecting a synthetic
+// `mg_gl_FragColor` output would collide with it.
+static bool has_explicit_frag_output(const std::string& active_uncommented_glsl) {
+    const size_t n = active_uncommented_glsl.size();
+    bool at_line_start = true;
+    int brace_depth = 0;
+    int paren_depth = 0;
+    bool stmt_has_out = false;
+    std::string_view last_ident;
+
+    auto finish_stmt = [&]() -> bool {
+        const bool is_user_out =
+            stmt_has_out && !last_ident.empty() &&
+            !(last_ident.size() >= 3 && last_ident.compare(0, 3, "gl_") == 0);
+        stmt_has_out = false;
+        last_ident = {};
+        return is_user_out;
+    };
+
+    for (size_t i = 0; i < n;) {
+        const char c = active_uncommented_glsl[i];
+        if (c == '\n') {
+            at_line_start = true;
+            ++i;
+            continue;
+        }
+        if (at_line_start && c == '#') {
+            while (i < n && active_uncommented_glsl[i] != '\n') ++i;
+            continue;
+        }
+        if (!std::isspace(static_cast<unsigned char>(c))) {
+            at_line_start = false;
+        }
+        if (c == '{') {
+            stmt_has_out = false;
+            last_ident = {};
+            ++brace_depth;
+            ++i;
+            continue;
+        }
+        if (c == '}') {
+            if (brace_depth > 0) --brace_depth;
+            if (brace_depth == 0) {
+                stmt_has_out = false;
+                last_ident = {};
+            }
+            ++i;
+            continue;
+        }
+        if (brace_depth > 0) {
+            ++i;
+            continue;
+        }
+        if (c == ';') {
+            if (finish_stmt()) return true;
+            ++i;
+            continue;
+        }
+        if (c == '(') {
+            ++paren_depth;
+            ++i;
+            continue;
+        }
+        if (c == ')') {
+            if (paren_depth > 0) --paren_depth;
+            ++i;
+            continue;
+        }
+        if (paren_depth == 0 && (std::isalpha(static_cast<unsigned char>(c)) || c == '_')) {
+            const size_t start = i;
+            ++i;
+            while (i < n && is_ident_char(static_cast<unsigned char>(active_uncommented_glsl[i]))) ++i;
+            const std::string_view tok(active_uncommented_glsl.data() + start, i - start);
+            if (tok == "out") {
+                stmt_has_out = true;
+            } else {
+                last_ident = tok;
+            }
+            continue;
+        }
+        ++i;
+    }
+    return false;
+}
+
 static bool glslang_inited = false;
 std::string GLSLtoGLSLES_2(const char* glsl_code, GLenum glsl_type, uint essl_version, int& return_code) {
-    const bool strip_auto_io_locations = !has_identifier(glsl_code, "location");
+    const std::string uncommented_orig = strip_glsl_comments(glsl_code);
+    const bool strip_auto_input_locations = !has_io_layout_location(uncommented_orig, /*want_input=*/true);
+    const bool strip_auto_output_locations =
+        (glsl_type != GL_FRAGMENT_SHADER) && !has_io_layout_location(uncommented_orig, /*want_input=*/false);
     std::string correct_glsl_str = preprocess_glsl(glsl_code, glsl_type);
     LOG_D("Firstly converted GLSL:\n%s", correct_glsl_str.c_str())
+    const std::string uncommented_glsl = strip_glsl_comments(correct_glsl_str);
     bool needs_legacy_lowering = false;
-    int glsl_version = get_or_add_glsl_version(correct_glsl_str, needs_legacy_lowering);
+    int glsl_version = get_or_add_glsl_version(correct_glsl_str, uncommented_glsl, needs_legacy_lowering);
+    const std::string active_glsl = strip_inactive_version_branches(uncommented_glsl, glsl_version);
+    const bool has_frag_out = (glsl_type == GL_FRAGMENT_SHADER) && has_explicit_frag_output(active_glsl);
+    const bool uses_frag_color =
+        (glsl_type == GL_FRAGMENT_SHADER) && !has_frag_out && has_identifier(active_glsl, "gl_FragColor");
+    const bool uses_frag_data =
+        (glsl_type == GL_FRAGMENT_SHADER) && !has_frag_out && has_identifier(active_glsl, "gl_FragData");
     if (needs_legacy_lowering) {
         std::string legacy_preamble;
         if (glsl_type == GL_VERTEX_SHADER) {
             legacy_preamble += "#define attribute in\n#define varying out\n";
         } else if (glsl_type == GL_FRAGMENT_SHADER) {
             legacy_preamble += "#define varying in\n";
-            if (has_identifier(correct_glsl_str, "gl_FragColor")) {
+            if (uses_frag_data && !uses_frag_color) {
+                legacy_preamble +=
+                    "layout(location = 0) out vec4 mg_gl_FragData[8];\n#define gl_FragData mg_gl_FragData\n";
+            } else if (uses_frag_color && !uses_frag_data) {
                 legacy_preamble +=
                     "layout(location = 0) out vec4 mg_gl_FragColor;\n#define gl_FragColor mg_gl_FragColor\n";
-            }
-            if (has_identifier(correct_glsl_str, "gl_FragData")) {
+            } else if (uses_frag_color && uses_frag_data) {
+                // Keep location = 0 single-owner when both names appear (e.g. across #ifdef branches).
                 legacy_preamble +=
-                    "layout(location = 0) out vec4 mg_gl_FragData[4];\n#define gl_FragData mg_gl_FragData\n";
+                    "layout(location = 0) out vec4 mg_gl_FragData[8];\n"
+                    "#define gl_FragData mg_gl_FragData\n"
+                    "#define gl_FragColor mg_gl_FragData[0]\n";
             }
         }
         legacy_preamble +=
@@ -832,7 +1239,7 @@ std::string GLSLtoGLSLES_2(const char* glsl_code, GLenum glsl_type, uint essl_ve
             "#define textureCube texture\n";
         size_t insert_pos = find_insertion_point(correct_glsl_str);
         correct_glsl_str.insert(insert_pos, legacy_preamble);
-    } else if (glsl_type == GL_FRAGMENT_SHADER && has_identifier(correct_glsl_str, "gl_FragColor")) {
+    } else if (glsl_type == GL_FRAGMENT_SHADER && uses_frag_color) {
         if (glsl_version < 330) {
             correct_glsl_str = replace_line_starting_with(correct_glsl_str, "#version", "#version 330\n");
             glsl_version = 330;
@@ -854,7 +1261,8 @@ std::string GLSLtoGLSLES_2(const char* glsl_code, GLenum glsl_type, uint essl_ve
         return "";
     }
     errc = 0;
-    std::string essl = spirv_to_essl(spirv_code, essl_version, glsl_type, strip_auto_io_locations, errc);
+    std::string essl = spirv_to_essl(spirv_code, essl_version, glsl_type, strip_auto_input_locations,
+                                     strip_auto_output_locations, errc);
     if (errc != 0) {
         return_code = -2;
         return "";

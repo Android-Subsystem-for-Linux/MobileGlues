@@ -49,6 +49,9 @@ std::string handle_multidraw_func_name(std::string name) {
 
 void* glXGetProcAddress(const char* name) {
     LOG()
+    if (!name || name[0] == '\0') {
+        return nullptr;
+    }
 #ifdef MG_NO_PUBLIC_EGL
     mg_ensure_init();
 #endif
@@ -56,19 +59,16 @@ void* glXGetProcAddress(const char* name) {
 #ifdef __APPLE__
     return dlsym((void*)(~(uintptr_t)0), real_func_name.c_str());
 #else
-
-    void* proc = dlsym(RTLD_DEFAULT, real_func_name.c_str());
-    if (!proc) {
-        static void* self_handle = []() -> void* {
-            Dl_info info{};
-            if (dladdr(reinterpret_cast<void*>(&glXGetProcAddress), &info) != 0 && info.dli_fname) {
-                return dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_LAZY);
-            }
-            return nullptr;
-        }();
-        if (self_handle) {
-            proc = dlsym(self_handle, real_func_name.c_str());
+    static void* self_handle = []() -> void* {
+        Dl_info info{};
+        if (dladdr(reinterpret_cast<void*>(&glXGetProcAddress), &info) != 0 && info.dli_fname) {
+            return dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_LAZY);
         }
+        return nullptr;
+    }();
+    void* proc = self_handle ? dlsym(self_handle, real_func_name.c_str()) : nullptr;
+    if (!proc) {
+        proc = dlsym(RTLD_DEFAULT, real_func_name.c_str());
     }
 
     if (!proc) {
