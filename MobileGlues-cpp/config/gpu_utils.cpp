@@ -6,6 +6,7 @@
 // End of Source File Header
 
 #include "gpu_utils.h"
+#include "../egl/context.h"
 #include "../gles/loader.h"
 #if !defined(__APPLE__)
 #include "vulkan/vulkan.h"
@@ -34,6 +35,11 @@ namespace egl_func {
     PFNEGLMAKECURRENTPROC eglMakeCurrent = nullptr;
     PFNEGLDESTROYCONTEXTPROC eglDestroyContext = nullptr;
     PFNEGLTERMINATEPROC eglTerminate = nullptr;
+    PFNEGLGETCURRENTDISPLAYPROC eglGetCurrentDisplay = nullptr;
+    PFNEGLGETCURRENTSURFACEPROC eglGetCurrentSurface = nullptr;
+    PFNEGLGETCURRENTCONTEXTPROC eglGetCurrentContext = nullptr;
+    PFNEGLQUERYAPIPROC eglQueryAPI = nullptr;
+    PFNEGLBINDAPIPROC eglBindAPI = nullptr;
 } // namespace egl_func
 
 template <typename T>
@@ -60,6 +66,11 @@ static bool loadEGLFunctions(void* lib) {
     egl_func::eglMakeCurrent = (PFNEGLMAKECURRENTPROC)dlsym(lib, "eglMakeCurrent");
     egl_func::eglDestroyContext = (PFNEGLDESTROYCONTEXTPROC)dlsym(lib, "eglDestroyContext");
     egl_func::eglTerminate = (PFNEGLTERMINATEPROC)dlsym(lib, "eglTerminate");
+    egl_func::eglGetCurrentDisplay = (PFNEGLGETCURRENTDISPLAYPROC)dlsym(lib, "eglGetCurrentDisplay");
+    egl_func::eglGetCurrentSurface = (PFNEGLGETCURRENTSURFACEPROC)dlsym(lib, "eglGetCurrentSurface");
+    egl_func::eglGetCurrentContext = (PFNEGLGETCURRENTCONTEXTPROC)dlsym(lib, "eglGetCurrentContext");
+    egl_func::eglQueryAPI = (PFNEGLQUERYAPIPROC)dlsym(lib, "eglQueryAPI");
+    egl_func::eglBindAPI = (PFNEGLBINDAPIPROC)dlsym(lib, "eglBindAPI");
 
     return egl_func::eglGetDisplay && egl_func::eglInitialize && egl_func::eglChooseConfig &&
            egl_func::eglCreateContext && egl_func::eglMakeCurrent && egl_func::eglDestroyContext &&
@@ -73,16 +84,55 @@ std::string getGPUInfo() {
         return std::string();
     }
 
+    const EGLenum prev_api = egl_func::eglQueryAPI ? egl_func::eglQueryAPI() : EGL_NONE;
+    const EGLDisplay prev_dpy = egl_func::eglGetCurrentDisplay ? egl_func::eglGetCurrentDisplay() : EGL_NO_DISPLAY;
+    const EGLSurface prev_draw =
+        egl_func::eglGetCurrentSurface ? egl_func::eglGetCurrentSurface(EGL_DRAW) : EGL_NO_SURFACE;
+    const EGLSurface prev_read =
+        egl_func::eglGetCurrentSurface ? egl_func::eglGetCurrentSurface(EGL_READ) : EGL_NO_SURFACE;
+    const EGLContext prev_ctx = egl_func::eglGetCurrentContext ? egl_func::eglGetCurrentContext() : EGL_NO_CONTEXT;
+
     EGLDisplay display = egl_func::eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    if (display == EGL_NO_DISPLAY) {
-        egl_func::eglTerminate(display);
+    bool display_initialized = false;
+    EGLContext ctx = EGL_NO_CONTEXT;
+    bool made_current = false;
+    std::string renderer;
+
+    auto cleanup = [&]() {
+        if (made_current) {
+            egl_func::eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        }
+        if (ctx != EGL_NO_CONTEXT) {
+            egl_func::eglDestroyContext(display, ctx);
+        }
+        if (display_initialized) {
+            const bool should_terminate = mg_display_release(display, true) && prev_dpy != display;
+            if (should_terminate) {
+                egl_func::eglTerminate(display);
+            }
+        }
+        if (prev_api != EGL_NONE && egl_func::eglBindAPI) {
+            egl_func::eglBindAPI(prev_api);
+        }
+        if (prev_dpy != EGL_NO_DISPLAY && prev_ctx != EGL_NO_CONTEXT) {
+            egl_func::eglMakeCurrent(prev_dpy, prev_draw, prev_read, prev_ctx);
+        }
         dlclose(egllib);
+    };
+
+    if (display == EGL_NO_DISPLAY) {
+        cleanup();
         return std::string();
     }
     if (egl_func::eglInitialize(display, nullptr, nullptr) != EGL_TRUE) {
-        egl_func::eglTerminate(display);
-        dlclose(egllib);
+        cleanup();
         return std::string();
+    }
+    display_initialized = true;
+    mg_display_initialised(display, true);
+
+    if (egl_func::eglBindAPI) {
+        egl_func::eglBindAPI(EGL_OPENGL_ES_API);
     }
 
     const EGLint attribs[] = {EGL_BLUE_SIZE,
@@ -102,30 +152,29 @@ std::string getGPUInfo() {
                               EGL_NONE};
     EGLint numConfigs = 0;
     if (egl_func::eglChooseConfig(display, attribs, nullptr, 0, &numConfigs) != EGL_TRUE || numConfigs == 0) {
-        egl_func::eglTerminate(display);
-        dlclose(egllib);
+        cleanup();
         return std::string();
     }
     EGLConfig config;
-    egl_func::eglChooseConfig(display, attribs, &config, 1, &numConfigs);
+    if (egl_func::eglChooseConfig(display, attribs, &config, 1, &numConfigs) != EGL_TRUE || numConfigs == 0) {
+        cleanup();
+        return std::string();
+    }
 
     const EGLint ctxAttribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
-    EGLContext ctx = egl_func::eglCreateContext(display, config, EGL_NO_CONTEXT, ctxAttribs);
+    ctx = egl_func::eglCreateContext(display, config, EGL_NO_CONTEXT, ctxAttribs);
     if (ctx == EGL_NO_CONTEXT) {
-        egl_func::eglTerminate(display);
-        dlclose(egllib);
+        cleanup();
         return std::string();
     }
 
     if (egl_func::eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx) != EGL_TRUE) {
-        egl_func::eglDestroyContext(display, ctx);
-        egl_func::eglTerminate(display);
-        dlclose(egllib);
+        cleanup();
         return std::string();
     }
+    made_current = true;
 
     void* glesLib = open_lib(gles3_lib, nullptr);
-    std::string renderer;
     if (glesLib) {
         auto glGetString = (const GLubyte* (*)(GLenum))dlsym(glesLib, "glGetString");
         if (glGetString) {
@@ -137,11 +186,7 @@ std::string getGPUInfo() {
         dlclose(glesLib);
     }
 
-    egl_func::eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    egl_func::eglDestroyContext(display, ctx);
-    egl_func::eglTerminate(display);
-    dlclose(egllib);
-
+    cleanup();
     return renderer;
 }
 
