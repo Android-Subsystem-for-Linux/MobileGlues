@@ -1052,8 +1052,7 @@ void glTexStorage2D(GLenum target, GLsizei levels, GLenum internalFormat, GLsize
     tex->swizzle_param[2] = GL_BLUE;
     tex->swizzle_param[3] = GL_ALPHA;
 
-    GLenum ERR = GLES.glGetError();
-    if (ERR != GL_NO_ERROR) LOG_E("glTexStorage2D ERROR: %d", ERR)
+    CHECK_GL_ERROR
 }
 
 void glTexStorage3D(GLenum target, GLsizei levels, GLenum internalFormat, GLsizei width, GLsizei height,
@@ -1350,6 +1349,8 @@ void glRenderbufferStorage(GLenum target, GLenum internalFormat, GLsizei width, 
 
     INIT_CHECK_GL_ERROR_FORCE
 
+    internalFormat = mg_convert_renderbuffer_internal_format(internalFormat);
+
     LOG_D("glRenderbufferStorage, target: %s, internalFormat: %s, width: %d, "
           "height: %d",
           glEnumToString(target), glEnumToString(internalFormat), width, height)
@@ -1359,11 +1360,24 @@ void glRenderbufferStorage(GLenum target, GLenum internalFormat, GLsizei width, 
     CHECK_GL_ERROR_NO_INIT
 }
 
+#ifndef __APPLE__
+extern "C" GLAPI GLAPIENTRY void glRenderbufferStorageEXT(GLenum target, GLenum internalFormat, GLsizei width,
+                                                          GLsizei height)
+    __attribute__((alias("glRenderbufferStorage")));
+#else
+extern "C" GLAPI GLAPIENTRY void glRenderbufferStorageEXT(GLenum target, GLenum internalFormat, GLsizei width,
+                                                          GLsizei height) {
+    glRenderbufferStorage(target, internalFormat, width, height);
+}
+#endif
+
 void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum internalFormat, GLsizei width,
                                       GLsizei height) {
     LOG()
 
     INIT_CHECK_GL_ERROR_FORCE
+
+    internalFormat = mg_convert_renderbuffer_internal_format(internalFormat);
 
     LOG_D("glRenderbufferStorageMultisample, target: %d, samples: %d, "
           "internalFormat: %d, width: %d, height: %d",
