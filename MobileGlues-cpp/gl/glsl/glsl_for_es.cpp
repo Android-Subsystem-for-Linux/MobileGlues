@@ -14,7 +14,9 @@
 #include <fstream>
 #include "../log.h"
 #include "glslang/SPIRV/GlslangToSpv.h"
+#include <cctype>
 #include <string>
+#include <string_view>
 #include <regex>
 #include <strstream>
 #include <algorithm>
@@ -786,25 +788,84 @@ static std::string spirv_to_essl(std::vector<unsigned int> spirv, uint essl_vers
     return essl;
 }
 
+static bool is_ident_char(unsigned char c) {
+    return std::isalnum(c) || c == '_';
+}
+
+static std::string strip_glsl_comments(std::string_view src) {
+    std::string out;
+    out.reserve(src.size());
+    const size_t n = src.size();
+    for (size_t i = 0; i < n;) {
+        if (i + 1 < n && src[i] == '/' && src[i + 1] == '/') {
+            i += 2;
+            while (i < n && src[i] != '\n') ++i;
+            out.push_back(' ');
+        } else if (i + 1 < n && src[i] == '/' && src[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/')) {
+                if (src[i] == '\n') out.push_back('\n');
+                ++i;
+            }
+            if (i + 1 < n) {
+                i += 2;
+            } else {
+                i = n;
+            }
+            out.push_back(' ');
+        } else {
+            out.push_back(src[i++]);
+        }
+    }
+    return out;
+}
+
 static bool has_identifier(const std::string& src, const char* ident) {
     const size_t n = strlen(ident);
     size_t pos = 0;
     while ((pos = src.find(ident, pos)) != std::string::npos) {
-        const bool left_ok =
-            (pos == 0) || !(std::isalnum(static_cast<unsigned char>(src[pos - 1])) || src[pos - 1] == '_');
-        const bool right_ok = (pos + n == src.size()) ||
-                              !(std::isalnum(static_cast<unsigned char>(src[pos + n])) || src[pos + n] == '_');
+        const bool left_ok = (pos == 0) || !is_ident_char(static_cast<unsigned char>(src[pos - 1]));
+        const bool right_ok = (pos + n == src.size()) || !is_ident_char(static_cast<unsigned char>(src[pos + n]));
         if (left_ok && right_ok) return true;
         pos += n;
     }
     return false;
 }
 
+static bool has_layout_location(const std::string& src) {
+    size_t pos = 0;
+    while ((pos = src.find("layout", pos)) != std::string::npos) {
+        const bool left_ok = (pos == 0) || !is_ident_char(static_cast<unsigned char>(src[pos - 1]));
+        const bool right_ok = (pos + 6 == src.size()) || !is_ident_char(static_cast<unsigned char>(src[pos + 6]));
+        pos += 6;
+        if (!left_ok || !right_ok) continue;
+        size_t i = pos;
+        while (i < src.size() && std::isspace(static_cast<unsigned char>(src[i]))) ++i;
+        if (i >= src.size() || src[i] != '(') continue;
+        int depth = 1;
+        const size_t start = ++i;
+        while (i < src.size() && depth > 0) {
+            if (src[i] == '(')
+                ++depth;
+            else if (src[i] == ')')
+                --depth;
+            ++i;
+        }
+        const size_t end = (depth == 0) ? (i - 1) : i;
+        if (has_identifier(src.substr(start, end - start), "location")) {
+            return true;
+        }
+        pos = i;
+    }
+    return false;
+}
+
 static bool glslang_inited = false;
 std::string GLSLtoGLSLES_2(const char* glsl_code, GLenum glsl_type, uint essl_version, int& return_code) {
-    const bool strip_auto_io_locations = !has_identifier(glsl_code, "location");
+    const bool strip_auto_io_locations = !has_layout_location(strip_glsl_comments(glsl_code));
     std::string correct_glsl_str = preprocess_glsl(glsl_code, glsl_type);
     LOG_D("Firstly converted GLSL:\n%s", correct_glsl_str.c_str())
+    const std::string uncommented_glsl = strip_glsl_comments(correct_glsl_str);
     bool needs_legacy_lowering = false;
     int glsl_version = get_or_add_glsl_version(correct_glsl_str, needs_legacy_lowering);
     if (needs_legacy_lowering) {
@@ -813,13 +874,20 @@ std::string GLSLtoGLSLES_2(const char* glsl_code, GLenum glsl_type, uint essl_ve
             legacy_preamble += "#define attribute in\n#define varying out\n";
         } else if (glsl_type == GL_FRAGMENT_SHADER) {
             legacy_preamble += "#define varying in\n";
-            if (has_identifier(correct_glsl_str, "gl_FragColor")) {
-                legacy_preamble +=
-                    "layout(location = 0) out vec4 mg_gl_FragColor;\n#define gl_FragColor mg_gl_FragColor\n";
-            }
-            if (has_identifier(correct_glsl_str, "gl_FragData")) {
+            const bool uses_frag_color = has_identifier(uncommented_glsl, "gl_FragColor");
+            const bool uses_frag_data = has_identifier(uncommented_glsl, "gl_FragData");
+            if (uses_frag_data && !uses_frag_color) {
                 legacy_preamble +=
                     "layout(location = 0) out vec4 mg_gl_FragData[4];\n#define gl_FragData mg_gl_FragData\n";
+            } else if (uses_frag_color && !uses_frag_data) {
+                legacy_preamble +=
+                    "layout(location = 0) out vec4 mg_gl_FragColor;\n#define gl_FragColor mg_gl_FragColor\n";
+            } else if (uses_frag_color && uses_frag_data) {
+                // Keep location = 0 single-owner when both names appear (e.g. across #ifdef branches).
+                legacy_preamble +=
+                    "layout(location = 0) out vec4 mg_gl_FragData[4];\n"
+                    "#define gl_FragData mg_gl_FragData\n"
+                    "#define gl_FragColor mg_gl_FragData[0]\n";
             }
         }
         legacy_preamble +=
@@ -832,7 +900,7 @@ std::string GLSLtoGLSLES_2(const char* glsl_code, GLenum glsl_type, uint essl_ve
             "#define textureCube texture\n";
         size_t insert_pos = find_insertion_point(correct_glsl_str);
         correct_glsl_str.insert(insert_pos, legacy_preamble);
-    } else if (glsl_type == GL_FRAGMENT_SHADER && has_identifier(correct_glsl_str, "gl_FragColor")) {
+    } else if (glsl_type == GL_FRAGMENT_SHADER && has_identifier(uncommented_glsl, "gl_FragColor")) {
         if (glsl_version < 330) {
             correct_glsl_str = replace_line_starting_with(correct_glsl_str, "#version", "#version 330\n");
             glsl_version = 330;
