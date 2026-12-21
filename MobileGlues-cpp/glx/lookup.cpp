@@ -49,6 +49,9 @@ std::string handle_multidraw_func_name(std::string name) {
 
 void* glXGetProcAddress(const char* name) {
     LOG()
+#ifdef MG_NO_PUBLIC_EGL
+    mg_ensure_init();
+#endif
     std::string real_func_name = handle_multidraw_func_name(std::string(name));
 #ifdef __APPLE__
     return dlsym((void*)(~(uintptr_t)0), real_func_name.c_str());

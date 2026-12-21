@@ -77,7 +77,12 @@ int check_path() {
             mg_directory_path = strdup(var);
         } else {
             std::string origin_dir = resolve_origin_mg_dir();
-            mg_directory_path = origin_dir.empty() ? DEFAULT_MG_DIRECTORY_PATH : strdup(origin_dir.c_str());
+            if (!origin_dir.empty()) {
+                mg_directory_path = strdup(origin_dir.c_str());
+                is_custom_mg_dir = true;
+            } else {
+                mg_directory_path = DEFAULT_MG_DIRECTORY_PATH;
+            }
         }
     }
     config_file_path = concatenate(mg_directory_path, "/config.json");

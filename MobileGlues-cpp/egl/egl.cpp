@@ -504,6 +504,7 @@ namespace {
 } // namespace
 
 extern "C" int mg_proc_ready(void);
+extern "C" void mg_ensure_init(void);
 
 extern "C"
 {
@@ -1131,6 +1132,9 @@ extern "C"
     };
 
     __attribute__((visibility("default"))) const MgEglDispatch* mg_egl_dispatch(void) {
+#ifdef MG_NO_PUBLIC_EGL
+        mg_ensure_init();
+#endif
         if (!mg_proc_ready()) return nullptr;
         static const MgEglDispatch kDispatch = {
             eglGetError,
