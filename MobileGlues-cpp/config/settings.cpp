@@ -138,45 +138,46 @@ void init_settings() {
     }
 
     AngleMode finalAngleMode = AngleMode::Disabled;
-    std::string gpuString = getGPUInfo();
-    const char* gpu_cstr = gpuString.c_str();
-    LOG_D("GPU: %s", gpu_cstr ? gpu_cstr : "(unknown)")
-
-    int hasVk12 = hasVulkan12();
-    int isQcom = isAdreno(gpu_cstr);
-    int is730 = isAdreno730(gpu_cstr);
-    int is740 = isAdreno740(gpu_cstr);
-    int is830 = isAdreno830(gpu_cstr);
-    bool isANGLESupported = checkIfANGLESupported(gpu_cstr);
-
-    LOG_D("Has Vulkan 1.2? = %s", hasVk12 ? "true" : "false")
-    LOG_D("Is Adreno? = %s", isQcom ? "true" : "false")
-    LOG_D("Is Adreno 730? = %s", is730 ? "true" : "false")
-    LOG_D("Is Adreno 740? = %s", is740 ? "true" : "false")
-    LOG_D("Is Adreno 830? = %s", is830 ? "true" : "false")
-    LOG_D("Is ANGLE supported? = %s", isANGLESupported ? "true" : "false")
-
-    switch (angleConfig) {
-    case AngleConfig::ForceDisable:
+    bool isANGLESupported = false;
+    if (angleConfig == AngleConfig::ForceDisable) {
         finalAngleMode = AngleMode::Disabled;
-        LOG_D("ANGLE: Force disabled");
-        break;
+        LOG_D("ANGLE: Force disabled (skipping GPU/Vulkan probe)");
+    } else {
+        std::string gpuString = getGPUInfo();
+        const char* gpu_cstr = gpuString.c_str();
+        LOG_D("GPU: %s", gpu_cstr ? gpu_cstr : "(unknown)")
 
-    case AngleConfig::ForceEnable:
-        finalAngleMode = AngleMode::Enabled;
-        LOG_D("ANGLE: Force enabled");
-        break;
+        int hasVk12 = hasVulkan12();
+        int isQcom = isAdreno(gpu_cstr);
+        int is730 = isAdreno730(gpu_cstr);
+        int is740 = isAdreno740(gpu_cstr);
+        int is830 = isAdreno830(gpu_cstr);
+        isANGLESupported = checkIfANGLESupported(gpu_cstr);
 
-    case AngleConfig::EnableIfPossible: {
-        finalAngleMode = isANGLESupported ? AngleMode::Enabled : AngleMode::Disabled;
-        LOG_D("ANGLE: Conditionally %s", (finalAngleMode == AngleMode::Enabled) ? "enabled" : "disabled");
-        break;
-    }
+        LOG_D("Has Vulkan 1.2? = %s", hasVk12 ? "true" : "false")
+        LOG_D("Is Adreno? = %s", isQcom ? "true" : "false")
+        LOG_D("Is Adreno 730? = %s", is730 ? "true" : "false")
+        LOG_D("Is Adreno 740? = %s", is740 ? "true" : "false")
+        LOG_D("Is Adreno 830? = %s", is830 ? "true" : "false")
+        LOG_D("Is ANGLE supported? = %s", isANGLESupported ? "true" : "false")
 
-    case AngleConfig::DisableIfPossible:
-    default:
-        finalAngleMode = AngleMode::Disabled;
-        break;
+        switch (angleConfig) {
+        case AngleConfig::ForceEnable:
+            finalAngleMode = AngleMode::Enabled;
+            LOG_D("ANGLE: Force enabled");
+            break;
+
+        case AngleConfig::EnableIfPossible: {
+            finalAngleMode = isANGLESupported ? AngleMode::Enabled : AngleMode::Disabled;
+            LOG_D("ANGLE: Conditionally %s", (finalAngleMode == AngleMode::Enabled) ? "enabled" : "disabled");
+            break;
+        }
+
+        case AngleConfig::DisableIfPossible:
+        default:
+            finalAngleMode = AngleMode::Disabled;
+            break;
+        }
     }
 
     global_settings.angle = finalAngleMode;

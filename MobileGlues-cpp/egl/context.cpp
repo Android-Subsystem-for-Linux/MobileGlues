@@ -187,7 +187,7 @@ bool mg_display_release(EGLDisplay dpy, bool probe) {
     const auto it = g_display_refs.find(dpy);
     if (it == g_display_refs.end()) {
         ETRACE("mg_display_release(%p, probe=%d): not held at all", dpy, probe)
-        return false;
+        return !probe;
     }
     DisplayHolders& holders = it->second;
     (probe ? holders.probe : holders.app) = false;

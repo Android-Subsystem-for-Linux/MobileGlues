@@ -35,6 +35,7 @@ extern "C"
     static int g_initialized = 0;
 
     void proc_init();
+    void mg_ensure_init();
 
 #ifdef __cplusplus
 }

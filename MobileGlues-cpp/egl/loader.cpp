@@ -21,11 +21,39 @@
 static EGLDisplay eglDisplay = EGL_NO_DISPLAY;
 static EGLSurface eglSurface = EGL_NO_SURFACE;
 static EGLContext eglContext = EGL_NO_CONTEXT;
+static EGLenum savedEglApi = EGL_NONE;
+static EGLDisplay savedEglDisplay = EGL_NO_DISPLAY;
+static EGLSurface savedEglDrawSurface = EGL_NO_SURFACE;
+static EGLSurface savedEglReadSurface = EGL_NO_SURFACE;
+static EGLContext savedEglContext = EGL_NO_CONTEXT;
+static bool hasSavedEglState = false;
+
+static void restore_saved_egl_state() {
+    if (!hasSavedEglState) return;
+    LOAD_EGL(eglBindAPI);
+    LOAD_EGL(eglMakeCurrent);
+    if (savedEglApi != EGL_NONE && egl_eglBindAPI) {
+        egl_eglBindAPI(savedEglApi);
+    }
+    if (savedEglDisplay != EGL_NO_DISPLAY && savedEglContext != EGL_NO_CONTEXT && egl_eglMakeCurrent) {
+        egl_eglMakeCurrent(savedEglDisplay, savedEglDrawSurface, savedEglReadSurface, savedEglContext);
+    }
+    savedEglApi = EGL_NONE;
+    savedEglDisplay = EGL_NO_DISPLAY;
+    savedEglDrawSurface = EGL_NO_SURFACE;
+    savedEglReadSurface = EGL_NO_SURFACE;
+    savedEglContext = EGL_NO_CONTEXT;
+    hasSavedEglState = false;
+}
 
 void init_target_egl() {
     ETRACE("init_target_egl: starting the bootstrap probe")
     LOAD_EGL(eglGetProcAddress);
     LOAD_EGL(eglBindAPI);
+    LOAD_EGL(eglQueryAPI);
+    LOAD_EGL(eglGetCurrentDisplay);
+    LOAD_EGL(eglGetCurrentSurface);
+    LOAD_EGL(eglGetCurrentContext);
     LOAD_EGL(eglInitialize);
     LOAD_EGL(eglGetDisplay);
     LOAD_EGL(eglCreatePbufferSurface);
@@ -37,6 +65,14 @@ void init_target_egl() {
     LOAD_EGL(eglQueryString);
     LOAD_EGL(eglTerminate);
     LOAD_EGL(eglGetError);
+
+    savedEglApi = egl_eglQueryAPI ? egl_eglQueryAPI() : EGL_NONE;
+    savedEglDisplay = egl_eglGetCurrentDisplay ? egl_eglGetCurrentDisplay() : EGL_NO_DISPLAY;
+    savedEglDrawSurface = egl_eglGetCurrentSurface ? egl_eglGetCurrentSurface(EGL_DRAW) : EGL_NO_SURFACE;
+    savedEglReadSurface = egl_eglGetCurrentSurface ? egl_eglGetCurrentSurface(EGL_READ) : EGL_NO_SURFACE;
+    savedEglContext = egl_eglGetCurrentContext ? egl_eglGetCurrentContext() : EGL_NO_CONTEXT;
+    hasSavedEglState = true;
+    bool displayInitialized = false;
 
     EGLint configAttribs[] = {EGL_RED_SIZE,
                               8,
@@ -67,6 +103,7 @@ void init_target_egl() {
     }
 
     if (egl_eglInitialize(eglDisplay, NULL, NULL) == EGL_TRUE) {
+        displayInitialized = true;
         mg_display_initialised(eglDisplay, true);
     } else {
         LOG_E("eglInitialize failed (0x%x)", egl_eglGetError());
@@ -138,26 +175,30 @@ cleanup:
     // config the driver would not give us, a pbuffer it would not make -- tore
     // down EGL_DEFAULT_DISPLAY underneath the host process, taking contexts and
     // surfaces it had created before this library was ever loaded.
-    if (mg_display_release(eglDisplay, true)) {
+    if (displayInitialized && mg_display_release(eglDisplay, true) && savedEglDisplay != eglDisplay) {
         egl_eglTerminate(eglDisplay);
     }
     // Cleared so destroy_temp_egl_ctx, which runs at the end of proc_init whether
     // or not the probe came up, does not destroy the same handles a second time
     // and release a display this function has already let go of.
     eglDisplay = EGL_NO_DISPLAY;
+    restore_saved_egl_state();
     LOG_E("EGL initialization failed");
     ETRACE("init_target_egl: probe FAILED, all three handles released")
 }
 
 void destroy_temp_egl_ctx() {
     ETRACE("destroy_temp_egl_ctx: dpy=%p, ctx=%p, surface=%p", eglDisplay, eglContext, eglSurface)
-    if (eglDisplay == EGL_NO_DISPLAY) return;
+    if (eglDisplay == EGL_NO_DISPLAY) {
+        restore_saved_egl_state();
+        return;
+    }
 
     LOAD_EGL(eglDestroySurface);
     LOAD_EGL(eglDestroyContext);
     LOAD_EGL(eglMakeCurrent);
 
-    egl_eglMakeCurrent(eglDisplay, 0, 0, EGL_NO_CONTEXT);
+    egl_eglMakeCurrent(eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     if (eglSurface != EGL_NO_SURFACE) egl_eglDestroySurface(eglDisplay, eglSurface);
     if (eglContext != EGL_NO_CONTEXT) egl_eglDestroyContext(eglDisplay, eglContext);
     eglSurface = EGL_NO_SURFACE;
@@ -168,9 +209,10 @@ void destroy_temp_egl_ctx() {
     // marked every resource on EGL_DEFAULT_DISPLAY for destruction, including
     // contexts and surfaces the host process created before this library was
     // loaded.
-    if (mg_display_release(eglDisplay, true)) {
+    if (mg_display_release(eglDisplay, true) && savedEglDisplay != eglDisplay) {
         LOAD_EGL(eglTerminate);
         if (egl_eglTerminate) egl_eglTerminate(eglDisplay);
     }
     eglDisplay = EGL_NO_DISPLAY;
+    restore_saved_egl_state();
 }
