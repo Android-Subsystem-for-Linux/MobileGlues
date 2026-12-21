@@ -7,9 +7,73 @@
 
 #include "MultiBindWrapper.h"
 #include <cassert>
+#include "../../gles/loader.h"
 #include "../texture.h"
 
 #define DEBUG 0
+
+namespace {
+
+GLenum bindingQueryForTextureTarget(GLenum target) {
+    switch (target) {
+    case GL_TEXTURE_2D:
+        return GL_TEXTURE_BINDING_2D;
+    case GL_TEXTURE_3D:
+        return GL_TEXTURE_BINDING_3D;
+    case GL_TEXTURE_2D_ARRAY:
+        return GL_TEXTURE_BINDING_2D_ARRAY;
+    case GL_TEXTURE_CUBE_MAP:
+        return GL_TEXTURE_BINDING_CUBE_MAP;
+    case GL_TEXTURE_CUBE_MAP_ARRAY:
+        return GL_TEXTURE_BINDING_CUBE_MAP_ARRAY;
+    case GL_TEXTURE_2D_MULTISAMPLE:
+        return GL_TEXTURE_BINDING_2D_MULTISAMPLE;
+    case GL_TEXTURE_2D_MULTISAMPLE_ARRAY:
+        return GL_TEXTURE_BINDING_2D_MULTISAMPLE_ARRAY;
+    case GL_TEXTURE_BUFFER:
+        return GL_TEXTURE_BINDING_BUFFER;
+    default:
+        return 0;
+    }
+}
+
+GLenum resolveImageInternalFormat(TextureObject* texObject, GLuint texture) {
+    if (texObject->internal_format != 0 || GLES.glGetTexLevelParameteriv == nullptr) {
+        return texObject->internal_format;
+    }
+
+    const GLenum target = ConvertTextureTargetToGLEnum(texObject->target);
+    GLuint prevTex = 0;
+    bool canRestore = mg_driver_texture_binding(target, &prevTex);
+    if (!canRestore) {
+        const GLenum query = bindingQueryForTextureTarget(target);
+        if (query != 0 && GLES.glGetIntegerv != nullptr) {
+            GLint queried = 0;
+            GLES.glGetIntegerv(query, &queried);
+            prevTex = static_cast<GLuint>(queried);
+            canRestore = true;
+        }
+    }
+    if (!canRestore || (prevTex != texture && GLES.glBindTexture == nullptr)) {
+        return texObject->internal_format;
+    }
+
+    if (prevTex != texture) {
+        GLES.glBindTexture(target, texture);
+    }
+    GLint queriedFormat = 0;
+    const GLenum queryTarget = (target == GL_TEXTURE_CUBE_MAP) ? GL_TEXTURE_CUBE_MAP_POSITIVE_X : target;
+    GLES.glGetTexLevelParameteriv(queryTarget, 0, GL_TEXTURE_INTERNAL_FORMAT, &queriedFormat);
+    if (prevTex != texture) {
+        GLES.glBindTexture(target, prevTex);
+    }
+    if (queriedFormat != 0) {
+        texObject->internal_format = static_cast<GLenum>(queriedFormat);
+    }
+    return texObject->internal_format;
+}
+
+} // namespace
 
 void glBindTextures(GLuint first, GLsizei count, const GLuint* textures) {
     // The unit the driver is on, tracked as this layer issues glActiveTexture.
@@ -60,7 +124,8 @@ void glBindImageTextures(GLuint first, GLsizei count, const GLuint* textures) {
         if (texObject == nullptr) {
             glBindImageTexture(first + i, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R8);
         } else {
-            glBindImageTexture(first + i, textures[i], 0, GL_TRUE, 0, GL_READ_WRITE, texObject->internal_format);
+            const GLenum format = resolveImageInternalFormat(texObject, textures[i]);
+            glBindImageTexture(first + i, textures[i], 0, GL_TRUE, 0, GL_READ_WRITE, format);
         }
     }
 }
