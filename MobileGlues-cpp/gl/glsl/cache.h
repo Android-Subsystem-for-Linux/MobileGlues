@@ -12,10 +12,15 @@
 #include "../../config/config.h"
 #include "../../config/settings.h"
 
-#include <list>
 #include <array>
-#include <string>
+#include <cstddef>
 #include <cstdint>
+#include <list>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
 class Cache {
 public:
@@ -28,13 +33,11 @@ public:
     Cache(const Cache&) = delete;
     Cache& operator=(const Cache&) = delete;
 
-    const char* get(const char* glsl);
+    std::optional<std::string> get(const char* glsl);
     void put(const char* glsl, const char* essl);
     bool load();
-    // Serialises the whole cache immediately. put() no longer calls this on
-    // every insert -- see the persistence policy comment in cache.cpp -- so it
-    // doubles as the "flush what is pending" entry point for any teardown hook
-    // that later wants one.
+    // Flushes any buffered journal entries (or compacts if the file is missing
+    // or past the compaction threshold) immediately.
     void save();
 
     static Cache& get_instance();
@@ -50,22 +53,31 @@ private:
         size_t operator()(const std::array<uint8_t, 32>& key) const;
     };
 
+    using SnapshotList = std::vector<std::pair<std::array<uint8_t, 32>, std::string>>;
+
+    // Lock order invariant: io_mutex_ may enclose mutex_, never the reverse.
+    // mutex_ is always a leaf lock protecting in-memory structures.
+    mutable std::mutex mutex_;
+    std::mutex io_mutex_;
     std::list<CacheEntry> cacheList;
     using ListIterator = std::list<CacheEntry>::iterator;
     UnorderedMap<std::array<uint8_t, 32>, ListIterator, SHA256Hash> cacheMap;
     size_t cacheSize = 0;
 
-    // Entries inserted since the last save(), and when that save happened on
-    // CLOCK_MONOTONIC. The count is only a trigger, never a record of what is
-    // unwritten: save() always serialises the entire list, so whichever save
-    // runs next writes every pending entry regardless of how the counter got
-    // where it is.
-    int pendingEntries = 0;
-    int64_t lastSaveNs = 0;
+    // Newly inserted entries awaiting incremental journal append.
+    SnapshotList pendingAppend_;
+    size_t pendingAppendBytes_ = 0;
+    size_t onDiskBytes_ = 0;
+    uint64_t snapshotGen_ = 0;
+    uint64_t lastCommittedSnapshotGen_ = 0;
 
     static std::array<uint8_t, 32> computeSHA256(const uint8_t* data, size_t length);
-    void maintainCacheSize();
-    void flushIfDue();
+    void maintainCacheSizeLocked();
+    void takeSnapshotLocked(SnapshotList& snapshot, uint64_t& snapshotGen);
+    void flush(bool force);
+    bool appendBatchIO(const SnapshotList& batch, size_t& updatedDiskBytes);
+    bool writeCompactedIO(const SnapshotList& snapshot, uint64_t snapshotGen, size_t& writtenBytes);
+    bool loadLocked(bool& needsCompact);
 };
 
 #endif

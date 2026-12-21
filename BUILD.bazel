@@ -432,3 +432,21 @@ cc_test(
     linkopts = _MACOS_MIN_FLAGS,
     deps = [":mobileglues_headers"],
 )
+
+cc_test(
+    name = "glsl_cache_test",
+    size = "small",
+    srcs = [
+        "MobileGlues-cpp/gl/glsl/cache.cpp",
+        "MobileGlues-cpp/tests/glsl_cache_test.cpp",
+    ],
+    copts = [
+        "-std=gnu++20",
+        "-w",
+    ] + _MACOS_MIN_FLAGS,
+    linkopts = select({
+        "@platforms//os:linux": ["-lpthread"],
+        "//conditions:default": [],
+    }) + _MACOS_MIN_FLAGS,
+    deps = [":mobileglues_headers"],
+)

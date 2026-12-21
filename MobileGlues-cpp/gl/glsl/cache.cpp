@@ -6,11 +6,17 @@
 // End of Source File Header
 
 #include "cache.h"
+#include "xxhash32.h"
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
-#include <ctime>
-#include <fstream>
+#include <fcntl.h>
+#include <limits>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
 using namespace std;
 
@@ -85,16 +91,111 @@ namespace {
         h[6] += g;
         h[7] += hh;
     }
+
+    // Persistence format: append-only framed journal (MGSC0002).
+    //
+    // Layout:
+    //   Header (8 bytes): "MGSC0002"
+    //   Records (repeated):
+    //     sha256   : 32 bytes
+    //     essl_len : uint32 little-endian (non-zero, excludes NUL)
+    //     checksum : uint32 little-endian (XXHash32 over sha256 || essl_len || essl)
+    //     essl     : essl_len raw bytes
+    //
+    // Using an append-only journal avoids spawning background threads inside a
+    // guest GL shared library (eliminating fork(), dlclose(), and atexit()
+    // hazards) while cutting steady-state flush I/O from O(total cache) (32 MiB)
+    // to O(new entries) (~4-64 KiB) with zero disk I/O on Cache::get().
+    constexpr char kJournalMagic[8] = {'M', 'G', 'S', 'C', '0', '0', '0', '2'};
+    constexpr size_t kJournalHeaderBytes = sizeof(kJournalMagic);
+    constexpr size_t kRecordHeaderBytes = 32 + sizeof(uint32_t) + sizeof(uint32_t);
+    constexpr uint32_t kChecksumSeed = 0x4D475343u; // "MGSC"
+
+    constexpr size_t kPendingEntriesBeforeFlush = 16;
+    constexpr size_t kPendingBytesBeforeFlush = 64ULL * 1024;
+    constexpr size_t kCompactMinSlackBytes = 4ULL * 1024 * 1024;
+
+    void writeLe32(uint8_t* dst, uint32_t value) {
+        dst[0] = static_cast<uint8_t>(value & 0xFFu);
+        dst[1] = static_cast<uint8_t>((value >> 8) & 0xFFu);
+        dst[2] = static_cast<uint8_t>((value >> 16) & 0xFFu);
+        dst[3] = static_cast<uint8_t>((value >> 24) & 0xFFu);
+    }
+
+    uint32_t readLe32(const uint8_t* src) {
+        return static_cast<uint32_t>(src[0]) | (static_cast<uint32_t>(src[1]) << 8) |
+               (static_cast<uint32_t>(src[2]) << 16) | (static_cast<uint32_t>(src[3]) << 24);
+    }
+
+    uint32_t computeRecordChecksum(const uint8_t sha256[32], uint32_t esslLen, const uint8_t* esslBytes) {
+        uint8_t lenBytes[4];
+        writeLe32(lenBytes, esslLen);
+        XXHash32 hasher(kChecksumSeed);
+        hasher.add(sha256, 32);
+        hasher.add(lenBytes, sizeof(lenBytes));
+        hasher.add(esslBytes, esslLen);
+        return hasher.hash();
+    }
+
+    void appendEncodedRecord(std::vector<uint8_t>& out, const std::array<uint8_t, 32>& sha256,
+                             const std::string& essl) {
+        if (essl.empty() || essl.size() > std::numeric_limits<uint32_t>::max()) return;
+        const uint32_t esslLen = static_cast<uint32_t>(essl.size());
+        const uint32_t checksum =
+            computeRecordChecksum(sha256.data(), esslLen, reinterpret_cast<const uint8_t*>(essl.data()));
+
+        const size_t offset = out.size();
+        out.resize(offset + kRecordHeaderBytes + esslLen);
+        uint8_t* dst = out.data() + offset;
+        memcpy(dst, sha256.data(), 32);
+        writeLe32(dst + 32, esslLen);
+        writeLe32(dst + 36, checksum);
+        memcpy(dst + kRecordHeaderBytes, essl.data(), esslLen);
+    }
+
+    bool writeAll(int fd, const uint8_t* data, size_t size) {
+        size_t written = 0;
+        while (written < size) {
+            const ssize_t n = ::write(fd, data + written, size - written);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (n == 0) return false;
+            written += static_cast<size_t>(n);
+        }
+        return true;
+    }
+
+    bool readAll(int fd, uint8_t* data, size_t size) {
+        size_t total = 0;
+        while (total < size) {
+            const ssize_t n = ::read(fd, data + total, size - total);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (n == 0) return false;
+            total += static_cast<size_t>(n);
+        }
+        return true;
+    }
+
+    size_t compactThresholdFor(size_t maxCacheSize) {
+        return std::max(maxCacheSize * 2, maxCacheSize + kCompactMinSlackBytes);
+    }
+
+    // get() and put() are called back to back with the same source on every miss
+    // -- once to discover the miss, once to file what the translator produced --
+    // and shader pack sources run to tens of kilobytes, so hashing twice per
+    // compile is half the hashing done for nothing. A missing get() parks its
+    // digest here together with the bytes it was computed from, and put() reuses
+    // it when the source matches byte for byte.
+    thread_local string g_hash_memo_source;
+    thread_local array<uint8_t, 32> g_hash_memo_digest{};
+    thread_local bool g_hash_memo_valid = false;
 } // namespace
 
-// Streamed over the caller's buffer. This used to copy the whole shader source
-// into a vector first, only to append nine to seventy-two bytes of padding to
-// it -- a full allocation and copy of the source on top of the hash itself.
-// Only the final partial block is materialised now. Digests are unchanged bit
-// for bit, so caches written by
-// earlier builds still hit; that was checked against the previous
-// implementation over every length up to 300 plus random multi-block inputs,
-// and against the FIPS 180-4 vectors.
 array<uint8_t, 32> Cache::computeSHA256(const uint8_t* data, size_t length) {
     uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
 
@@ -103,17 +204,12 @@ array<uint8_t, 32> Cache::computeSHA256(const uint8_t* data, size_t length) {
         sha256_compress(h, data + offset);
     }
 
-    // The tail is the remainder, a 0x80 byte, zero padding, and the message
-    // length in bits as a big-endian uint64. It needs a second block exactly
-    // when the remainder plus the 0x80 leaves no room for those eight bytes.
     const size_t remainder = length - offset;
     uint8_t tail[128] = {0};
     if (remainder > 0) memcpy(tail, data + offset, remainder);
     tail[remainder] = 0x80;
     const size_t tail_size = (remainder < 56) ? 64 : 128;
 
-    // Widened before the multiply: on 32-bit ABIs a size_t multiply would wrap
-    // at 512 MB of source and the two ABIs would then disagree on the digest.
     const uint64_t bit_length = static_cast<uint64_t>(length) * 8;
     for (int i = 0; i < 8; ++i) {
         tail[tail_size - 8 + i] = static_cast<uint8_t>(bit_length >> (56 - i * 8));
@@ -143,108 +239,62 @@ size_t Cache::SHA256Hash::operator()(const array<uint8_t, 32>& key) const {
     return hash;
 }
 
-// Persistence policy.
-//
-// put() used to call save() on every insert, and save() rewrites the whole file,
-// so a shader pack loading hundreds of programs paid O(n^2) bytes of I/O for a
-// file that is only ever read once, at startup. That is the stutter felt while a
-// world loads. The on-disk format is one "count, then entries" blob with nowhere
-// to append a single record, and it has to stay exactly that so caches written by
-// older builds keep loading -- what a save costs therefore cannot change, only
-// how often one happens.
-//
-// A save is deferred until 16 entries are pending or 5 seconds have passed since
-// the last one, whichever comes first, and the check runs on every cache
-// operation rather than only on inserts so that a run of hits still flushes a
-// tail left by earlier misses. The exposure that buys is bounded and small: a
-// crash or an Android kill loses at most the 15 most recently translated
-// shaders, and only ones translated since the last flush -- they are recompiled
-// and re-cached on the next run. Nothing older can be lost, because save() no
-// longer overwrites the live file in place.
-//
-// The alternative shape, write-behind on a thread, was rejected: it needs a
-// lock around cacheList that nothing in this class has today, and a background
-// writer racing an Android kill has the same failure window anyway.
-namespace {
-    constexpr int kPendingEntriesBeforeSave = 16;
-    constexpr int64_t kSaveIntervalNs = 5LL * 1000 * 1000 * 1000;
-
-    int64_t monotonic_now_ns() {
-        // CLOCK_MONOTONIC, so a wall-clock jump -- which Android does hand out
-        // after an NTP sync -- can neither stall the flush nor force one.
-        timespec ts{};
-        if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-        return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
-    }
-
-    // get() and put() are called back to back with the same source on every miss
-    // -- once to discover the miss, once to file what the translator produced --
-    // and shader pack sources run to tens of kilobytes, so hashing twice per
-    // compile is half the hashing done for nothing. A missing get() parks its
-    // digest here together with the bytes it was computed from, and put() reuses
-    // it when the source matches byte for byte.
-    //
-    // The match has to be on content. Keying on the pointer would be wrong: the
-    // caller hashes a local std::string, so a later compile can hand back the
-    // same address holding different text, and a false match would file one
-    // shader's ESSL under another shader's hash -- a silently wrong program for
-    // as long as the cache lives. The memcmp that rules that out is still one to
-    // two orders of magnitude cheaper than the SHA-256 it replaces.
-    //
-    // thread_local, not members, because the pair is always issued from one
-    // thread while this class takes no lock anywhere: two threads translating at
-    // once could otherwise interleave the two stores and leave one thread's
-    // bytes standing next to the other thread's digest.
-    thread_local string g_hash_memo_source;
-    thread_local array<uint8_t, 32> g_hash_memo_digest{};
-    thread_local bool g_hash_memo_valid = false;
-} // namespace
-
 Cache::Cache() {
-    load();
-    lastSaveNs = monotonic_now_ns();
+    if (global_settings.max_glsl_cache_size > 0) {
+        load();
+    }
 }
 
 Cache::~Cache() {
-    // Best effort on top of the bound stated above, never the thing that bound
-    // rests on: the instance is a function-local static, so this runs on an
-    // orderly unload or exit and not at all when Android kills the process.
-    // Both globals it reaches through save() outlive it -- global_settings_t is
-    // trivially destructible, glsl_cache_file_path is a never-freed raw pointer,
-    // and this object is constructed lazily on the first translation, hence
-    // destroyed before either of them.
-    if (pendingEntries > 0) save();
+    // Best-effort flush of any remaining buffered entries on orderly unload or
+    // exit. Both globals reached by flush() outlive the function-local static
+    // instance: global_settings is trivially destructible and
+    // glsl_cache_file_path is a never-freed raw pointer.
+    flush(/*force=*/true);
 }
 
-void Cache::flushIfDue() {
-    if (pendingEntries == 0) return;
-    if (pendingEntries < kPendingEntriesBeforeSave && (monotonic_now_ns() - lastSaveNs) < kSaveIntervalNs) return;
-    save();
+void Cache::takeSnapshotLocked(SnapshotList& snapshot, uint64_t& snapshotGen) {
+    snapshotGen = ++snapshotGen_;
+    pendingAppend_.clear();
+    pendingAppendBytes_ = 0;
+    snapshot.clear();
+    snapshot.reserve(cacheList.size());
+    for (const auto& entry : cacheList) {
+        snapshot.emplace_back(entry.sha256, entry.essl);
+    }
 }
 
-const char* Cache::get(const char* glsl) {
-    if (global_settings.max_glsl_cache_size <= 0) return nullptr;
-    flushIfDue();
+std::optional<std::string> Cache::get(const char* glsl) {
+    if (global_settings.max_glsl_cache_size <= 0 || glsl == nullptr) return std::nullopt;
 
     const size_t length = strlen(glsl);
-    auto hash = computeSHA256(reinterpret_cast<const uint8_t*>(glsl), length);
-    auto it = cacheMap.find(hash);
-    if (it == cacheMap.end()) {
-        // A miss is what put() follows; a hit ends the translation here, so only
-        // the miss is worth remembering.
+    const auto hash = computeSHA256(reinterpret_cast<const uint8_t*>(glsl), length);
+
+    std::optional<std::string> result;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = cacheMap.find(hash);
+        if (it != cacheMap.end()) {
+            cacheList.splice(cacheList.end(), cacheList, it->second);
+            result = it->second->essl;
+        }
+    }
+
+    if (!result.has_value()) {
         g_hash_memo_valid = false;
         g_hash_memo_source.assign(glsl, length);
         g_hash_memo_digest = hash;
         g_hash_memo_valid = true;
-        return nullptr;
     }
 
-    cacheList.splice(cacheList.end(), cacheList, it->second);
-    return it->second->essl.c_str();
+    return result;
 }
 
 void Cache::put(const char* glsl, const char* essl) {
-    if (global_settings.max_glsl_cache_size <= 0) return;
+    if (global_settings.max_glsl_cache_size <= 0 || glsl == nullptr || essl == nullptr) return;
+
+    const size_t esslLen = strlen(essl);
+    if (esslLen == 0 || esslLen > std::numeric_limits<uint32_t>::max()) return;
 
     const size_t length = strlen(glsl);
     array<uint8_t, 32> hash;
@@ -254,26 +304,40 @@ void Cache::put(const char* glsl, const char* essl) {
     } else {
         hash = computeSHA256(reinterpret_cast<const uint8_t*>(glsl), length);
     }
-    size_t esslStrSize = strlen(essl) + 1;
 
-    size_t entryMemory = sizeof(CacheEntry::sha256) + sizeof(size_t) + esslStrSize;
+    const size_t esslStrSize = esslLen + 1;
+    const size_t entryMemory = sizeof(CacheEntry::sha256) + sizeof(size_t) + esslStrSize;
 
-    if (auto it = cacheMap.find(hash); it != cacheMap.end()) {
-        cacheSize -= (sizeof(CacheEntry::sha256) + sizeof(size_t) + it->second->size);
-        cacheList.erase(it->second);
-        cacheMap.erase(it);
+    bool shouldFlush = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (auto it = cacheMap.find(hash); it != cacheMap.end()) {
+            cacheSize -= (sizeof(CacheEntry::sha256) + sizeof(size_t) + it->second->size);
+            cacheList.erase(it->second);
+            cacheMap.erase(it);
+        }
+
+        string esslStr(essl, esslLen);
+        cacheList.emplace_back(CacheEntry{hash, esslStr, esslStrSize});
+        cacheMap[hash] = prev(cacheList.end());
+        cacheSize += entryMemory;
+
+        maintainCacheSizeLocked();
+
+        if (cacheMap.count(hash) > 0) {
+            pendingAppend_.emplace_back(hash, move(esslStr));
+            pendingAppendBytes_ += kRecordHeaderBytes + esslLen;
+            shouldFlush = pendingAppend_.size() >= kPendingEntriesBeforeFlush ||
+                          pendingAppendBytes_ >= kPendingBytesBeforeFlush;
+        }
     }
 
-    cacheList.emplace_back(CacheEntry{hash, essl, esslStrSize});
-    cacheMap[hash] = prev(cacheList.end());
-    cacheSize += entryMemory;
-
-    maintainCacheSize();
-    ++pendingEntries;
-    flushIfDue();
+    if (shouldFlush) {
+        flush(/*force=*/false);
+    }
 }
 
-void Cache::maintainCacheSize() {
+void Cache::maintainCacheSizeLocked() {
     if (global_settings.max_glsl_cache_size <= 0) return;
     while (cacheSize > global_settings.max_glsl_cache_size && !cacheList.empty()) {
         const auto& oldEntry = cacheList.front();
@@ -285,94 +349,280 @@ void Cache::maintainCacheSize() {
 }
 
 bool Cache::load() {
-    try {
-        // check_path() runs long before the first translation, but the path is a
-        // global that starts null and ifstream would take it straight to fopen.
-        if (!glsl_cache_file_path) return false;
-        ifstream file(glsl_cache_file_path, ios::binary);
-        if (!file) return false;
+    if (global_settings.max_glsl_cache_size <= 0 || !glsl_cache_file_path) return false;
 
-        size_t count;
-        file.read(reinterpret_cast<char*>(&count), sizeof(count));
-
-        while (count--) {
-            array<uint8_t, 32> hash{};
-            size_t esslSize;
-
-            file.read(reinterpret_cast<char*>(hash.data()), hash.size());
-            file.read(reinterpret_cast<char*>(&esslSize), sizeof(esslSize));
-
-            string essl(esslSize, '\0');
-            file.read(essl.data(), (long)esslSize);
-
-            if (cacheMap.count(hash)) continue;
-
-            size_t entryMemory = sizeof(CacheEntry::sha256) + sizeof(size_t) + esslSize;
-            cacheSize += entryMemory;
-
-            cacheList.emplace_back(CacheEntry{hash, move(essl), esslSize});
-            cacheMap[hash] = prev(cacheList.end());
+    std::lock_guard<std::mutex> io_lock(io_mutex_);
+    bool loaded = false;
+    bool needsCompact = false;
+    SnapshotList snapshot;
+    uint64_t snapshotGen = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        loaded = loadLocked(needsCompact);
+        if (loaded && needsCompact) {
+            takeSnapshotLocked(snapshot, snapshotGen);
         }
-
-        maintainCacheSize();
-        return true;
     }
-    catch (...) {
+
+    if (loaded && needsCompact) {
+        size_t writtenBytes = 0;
+        if (writeCompactedIO(snapshot, snapshotGen, writtenBytes)) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            onDiskBytes_ = writtenBytes;
+        }
+    }
+    return loaded;
+}
+
+bool Cache::loadLocked(bool& needsCompact) {
+    needsCompact = false;
+    if (global_settings.max_glsl_cache_size <= 0) return false;
+    if (!glsl_cache_file_path) return false;
+
+    cacheMap.clear();
+    cacheList.clear();
+    cacheSize = 0;
+    pendingAppend_.clear();
+    pendingAppendBytes_ = 0;
+    onDiskBytes_ = 0;
+
+    auto discardCorrupt = [&]() {
         LOG_W_FORCE("Error while loading glsl cache file. Clearing it...")
         cacheMap.clear();
-        cacheSize = 0;
         cacheList.clear();
-        save();
+        cacheSize = 0;
+        onDiskBytes_ = 0;
+        std::remove(glsl_cache_file_path);
         return false;
+    };
+
+    const int fd = ::open(glsl_cache_file_path, O_RDONLY);
+    if (fd < 0) return false;
+
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(kJournalHeaderBytes)) {
+        ::close(fd);
+        return discardCorrupt();
     }
+
+    const size_t fileSize = static_cast<size_t>(st.st_size);
+    const size_t maxCacheSize = global_settings.max_glsl_cache_size;
+    // Allow generous headroom over the live budget so journals pending startup
+    // compaction are still read cleanly, while bounding allocations on corrupt files.
+    const size_t maxAllowedFileSize = std::max(compactThresholdFor(maxCacheSize) * 2, maxCacheSize * 4) +
+                                      kJournalHeaderBytes;
+    if (fileSize > maxAllowedFileSize) {
+        ::close(fd);
+        return discardCorrupt();
+    }
+
+    std::vector<uint8_t> buf(fileSize);
+    const bool readOk = readAll(fd, buf.data(), fileSize);
+    ::close(fd);
+    if (!readOk) {
+        return discardCorrupt();
+    }
+
+    if (memcmp(buf.data(), kJournalMagic, kJournalHeaderBytes) != 0) {
+        return discardCorrupt();
+    }
+
+    bool truncatedOrCorruptTail = false;
+    size_t pos = kJournalHeaderBytes;
+    while (pos < fileSize) {
+        const size_t remaining = fileSize - pos;
+        if (remaining < kRecordHeaderBytes) {
+            truncatedOrCorruptTail = true;
+            break;
+        }
+
+        const uint8_t* rec = buf.data() + pos;
+        const uint32_t esslLen = readLe32(rec + 32);
+        const uint32_t storedChecksum = readLe32(rec + 36);
+        if (esslLen == 0 || esslLen > maxCacheSize || esslLen > remaining - kRecordHeaderBytes) {
+            truncatedOrCorruptTail = true;
+            break;
+        }
+
+        const uint8_t* esslBytes = rec + kRecordHeaderBytes;
+        const uint32_t actualChecksum = computeRecordChecksum(rec, esslLen, esslBytes);
+        if (actualChecksum != storedChecksum) {
+            truncatedOrCorruptTail = true;
+            break;
+        }
+
+        array<uint8_t, 32> hash{};
+        memcpy(hash.data(), rec, hash.size());
+
+        if (auto it = cacheMap.find(hash); it != cacheMap.end()) {
+            cacheSize -= (sizeof(CacheEntry::sha256) + sizeof(size_t) + it->second->size);
+            cacheList.erase(it->second);
+            cacheMap.erase(it);
+        }
+
+        const size_t storedSize = static_cast<size_t>(esslLen) + 1;
+        const size_t entryMemory = sizeof(CacheEntry::sha256) + sizeof(size_t) + storedSize;
+        cacheList.emplace_back(CacheEntry{hash, string(reinterpret_cast<const char*>(esslBytes), esslLen), storedSize});
+        cacheMap[hash] = prev(cacheList.end());
+        cacheSize += entryMemory;
+
+        pos += kRecordHeaderBytes + esslLen;
+    }
+
+    maintainCacheSizeLocked();
+    onDiskBytes_ = fileSize;
+
+    // Compact on load if a crash left corrupt trailing bytes (so future
+    // O_APPEND writes never land behind an unreadable tail) or if the journal
+    // has grown past 1.5x the configured memory budget.
+    needsCompact = truncatedOrCorruptTail || (fileSize > maxCacheSize + maxCacheSize / 2);
+    return true;
 }
 
 void Cache::save() {
-    if (global_settings.max_glsl_cache_size <= 0) return;
-    if (!glsl_cache_file_path) return;
+    flush(/*force=*/true);
+}
 
-    // Cleared before the attempt, not after it. save() serialises the whole list
-    // every time, so the counter is a trigger and not a record of what is
-    // missing: if this write fails, the next one still writes those entries, and
-    // clearing here is what stops a device with a full or unwritable /sdcard
-    // from retrying a whole-file write on every single compile.
-    pendingEntries = 0;
-    lastSaveNs = monotonic_now_ns();
+void Cache::flush(bool force) {
+    if (global_settings.max_glsl_cache_size <= 0 || !glsl_cache_file_path) return;
 
-    // Written to a sibling and renamed over the cache instead of truncating the
-    // live file: the write costs the same, but a crash in the middle of one can
-    // no longer leave a half-written file that load() can only react to by
-    // discarding every entry in it. rename(2) is atomic against this process
-    // dying, which is the failure this cache has; it promises nothing about
-    // power loss, which regenerable data does not need protecting from.
-    const string temp_path = string(glsl_cache_file_path) + ".new";
+    std::lock_guard<std::mutex> io_lock(io_mutex_);
+
+    SnapshotList batch;
+    SnapshotList snapshot;
+    uint64_t snapshotGen = 0;
+    bool shouldAppend = false;
+    bool shouldCompact = false;
     {
-        ofstream file(temp_path, ios::binary);
-        if (!file) return;
-
-        size_t count = cacheList.size();
-        file.write(reinterpret_cast<const char*>(&count), sizeof(count));
-
-        for (const auto& entry : cacheList) {
-            file.write(reinterpret_cast<const char*>(entry.sha256.data()), (long)entry.sha256.size());
-            size_t esslSize = entry.size;
-            file.write(reinterpret_cast<const char*>(&esslSize), sizeof(esslSize));
-            file.write(entry.essl.data(), (long)esslSize);
-        }
-
-        file.flush();
-        if (!file) {
-            // A short write must not become the cache: keep whatever is already
-            // in place and drop the partial file.
-            file.close();
-            std::remove(temp_path.c_str());
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!force && pendingAppend_.size() < kPendingEntriesBeforeFlush &&
+            pendingAppendBytes_ < kPendingBytesBeforeFlush) {
             return;
         }
+        if (pendingAppend_.empty()) {
+            if (!force || onDiskBytes_ > 0 || cacheList.empty()) {
+                return;
+            }
+            takeSnapshotLocked(snapshot, snapshotGen);
+            shouldCompact = true;
+        } else {
+            const size_t maxCacheSize = global_settings.max_glsl_cache_size;
+            if (onDiskBytes_ == 0 || onDiskBytes_ + pendingAppendBytes_ > compactThresholdFor(maxCacheSize)) {
+                takeSnapshotLocked(snapshot, snapshotGen);
+                shouldCompact = true;
+            } else {
+                batch.swap(pendingAppend_);
+                pendingAppendBytes_ = 0;
+                shouldAppend = true;
+            }
+        }
+    }
+
+    if (shouldAppend) {
+        size_t updatedDiskBytes = 0;
+        if (appendBatchIO(batch, updatedDiskBytes)) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            onDiskBytes_ = updatedDiskBytes;
+            return;
+        }
+        // File vanished or lost its header (e.g. deleted externally); rebuild
+        // atomically from the full in-memory cache so existing entries persist.
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (cacheList.empty()) return;
+            takeSnapshotLocked(snapshot, snapshotGen);
+        }
+        shouldCompact = true;
+    }
+
+    if (shouldCompact) {
+        size_t writtenBytes = 0;
+        if (writeCompactedIO(snapshot, snapshotGen, writtenBytes)) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            onDiskBytes_ = writtenBytes;
+        }
+    }
+}
+
+bool Cache::appendBatchIO(const SnapshotList& batch, size_t& updatedDiskBytes) {
+    // Open without O_CREAT so a brand-new or deleted file is always created
+    // atomically via writeCompactedIO() with a single header at byte 0.
+    const int fd = ::open(glsl_cache_file_path, O_WRONLY | O_APPEND);
+    if (fd < 0) return false;
+
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(kJournalHeaderBytes)) {
+        ::close(fd);
+        return false;
+    }
+
+    size_t totalBytes = 0;
+    for (const auto& [sha256, essl] : batch) {
+        (void)sha256;
+        if (!essl.empty() && essl.size() <= std::numeric_limits<uint32_t>::max()) {
+            totalBytes += kRecordHeaderBytes + essl.size();
+        }
+    }
+    if (totalBytes == 0) {
+        updatedDiskBytes = static_cast<size_t>(st.st_size);
+        ::close(fd);
+        return true;
+    }
+
+    std::vector<uint8_t> encoded;
+    encoded.reserve(totalBytes);
+    for (const auto& [sha256, essl] : batch) {
+        appendEncodedRecord(encoded, sha256, essl);
+    }
+
+    const bool writeOk = writeAll(fd, encoded.data(), encoded.size());
+    const int closeRc = ::close(fd);
+    if (!writeOk || closeRc != 0) return false;
+
+    updatedDiskBytes = static_cast<size_t>(st.st_size) + encoded.size();
+    return true;
+}
+
+bool Cache::writeCompactedIO(const SnapshotList& snapshot, uint64_t snapshotGen, size_t& writtenBytes) {
+    if (snapshotGen < lastCommittedSnapshotGen_) return false;
+
+    static std::atomic<uint64_t> s_save_seq{0};
+    const string temp_path = string(glsl_cache_file_path) + ".new." + std::to_string(getpid()) + "." +
+                             std::to_string(s_save_seq.fetch_add(1, std::memory_order_relaxed));
+
+    size_t totalBytes = kJournalHeaderBytes;
+    for (const auto& [sha256, essl] : snapshot) {
+        (void)sha256;
+        if (!essl.empty() && essl.size() <= std::numeric_limits<uint32_t>::max()) {
+            totalBytes += kRecordHeaderBytes + essl.size();
+        }
+    }
+
+    std::vector<uint8_t> encoded;
+    encoded.reserve(totalBytes);
+    encoded.insert(encoded.end(), kJournalMagic, kJournalMagic + kJournalHeaderBytes);
+    for (const auto& [sha256, essl] : snapshot) {
+        appendEncodedRecord(encoded, sha256, essl);
+    }
+
+    const int fd = ::open(temp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return false;
+
+    const bool writeOk = writeAll(fd, encoded.data(), encoded.size());
+    const int closeRc = ::close(fd);
+    if (!writeOk || closeRc != 0) {
+        std::remove(temp_path.c_str());
+        return false;
     }
 
     if (std::rename(temp_path.c_str(), glsl_cache_file_path) != 0) {
         std::remove(temp_path.c_str());
+        return false;
     }
+
+    lastCommittedSnapshotGen_ = snapshotGen;
+    writtenBytes = encoded.size();
+    return true;
 }
 
 Cache& Cache::get_instance() {

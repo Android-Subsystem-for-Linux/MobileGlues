@@ -254,15 +254,20 @@ std::string GLSLtoGLSLES(const char* glsl_code, GLenum glsl_type, uint essl_vers
     // The cache holds the translation as SPIRV-Cross produced it, uniform
     // initialisers included, so a hit can report the defaults exactly as a miss
     // does. The trailing tag keeps entries from earlier builds of this version,
-    // which were stored already stripped, from being taken for that.
-    std::string sha256_string(glsl_code);
-    sha256_string += "\n//" + std::to_string(MAJOR) + "." + std::to_string(MINOR) + "." + std::to_string(REVISION) +
-                     "|" + std::to_string(essl_version) + "|udef2";
-    const char* cachedESSL = Cache::get_instance().get(sha256_string.c_str());
-    if (cachedESSL) {
-        LOG_D("GLSL Hit Cache:\n%s\n-->\n%s", glsl_code, cachedESSL)
-        return_code = 0;
-        return process_uniform_declarations(cachedESSL, uniform_defaults);
+    // which were stored already stripped, from being taken for that, and
+    // includes glsl_type so vertex/fragment shaders sharing source never collide.
+    const bool use_cache = global_settings.max_glsl_cache_size > 0;
+    std::string sha256_string;
+    if (use_cache) {
+        sha256_string.assign(glsl_code);
+        sha256_string += "\n//" + std::to_string(MAJOR) + "." + std::to_string(MINOR) + "." +
+                         std::to_string(REVISION) + "|" + std::to_string(essl_version) + "|" +
+                         std::to_string(glsl_type) + "|udef2";
+        if (auto cachedESSL = Cache::get_instance().get(sha256_string.c_str())) {
+            LOG_D("GLSL Hit Cache:\n%s\n-->\n%s", glsl_code, cachedESSL->c_str())
+            return_code = 0;
+            return process_uniform_declarations(*cachedESSL, uniform_defaults);
+        }
     }
 
     return_code = -1;
@@ -270,7 +275,9 @@ std::string GLSLtoGLSLES(const char* glsl_code, GLenum glsl_type, uint essl_vers
     // return_code):GLSLtoGLSLES_2(glsl_code, glsl_type, essl_version, return_code);
     std::string converted = GLSLtoGLSLES_2(glsl_code, glsl_type, essl_version, return_code);
     if (return_code >= 0 && !converted.empty()) {
-        Cache::get_instance().put(sha256_string.c_str(), converted.c_str());
+        if (use_cache) {
+            Cache::get_instance().put(sha256_string.c_str(), converted.c_str());
+        }
         converted = process_uniform_declarations(converted, uniform_defaults);
     }
 
