@@ -69,28 +69,72 @@ static std::string resolve_origin_mg_dir() {
     return {};
 }
 
+static bool mkdir_p(const std::string& path) {
+    if (path.empty()) return false;
+    std::string cur;
+    size_t pos = 0;
+    if (path[0] == '/') {
+        cur = "/";
+        pos = 1;
+    }
+    while (pos <= path.size()) {
+        size_t next = path.find('/', pos);
+        if (next == std::string::npos) next = path.size();
+        if (next > pos) {
+            if (!cur.empty() && cur.back() != '/') cur.push_back('/');
+            cur.append(path, pos, next - pos);
+            if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
+                return false;
+            }
+        }
+        pos = next + 1;
+    }
+    return true;
+}
+
+static std::string resolve_writable_cache_dir() {
+    if (const char* xdg = getenv("XDG_CACHE_HOME"); xdg && xdg[0] != '\0') {
+        return std::string(xdg) + "/mobileglues";
+    }
+    if (const char* home = getenv("HOME"); home && home[0] != '\0') {
+        return std::string(home) + "/.cache/mobileglues";
+    }
+    return {};
+}
+
 int check_path() {
+    std::string origin_dir = resolve_origin_mg_dir();
     if (!mg_directory_path) {
         char* var = getenv("MG_DIR_PATH");
         is_custom_mg_dir = var ? true : false;
-        if (var) {
+        if (var && var[0] != '\0') {
             mg_directory_path = strdup(var);
-        } else {
-            std::string origin_dir = resolve_origin_mg_dir();
-            if (!origin_dir.empty()) {
+        } else if (!origin_dir.empty()) {
+            // If the bundled origin directory is read-only (e.g. EROFS), keep reading
+            // config.json from it while placing writable cache/log files in XDG cache.
+            if (access(origin_dir.c_str(), W_OK) == 0) {
                 mg_directory_path = strdup(origin_dir.c_str());
-                is_custom_mg_dir = true;
             } else {
-                mg_directory_path = DEFAULT_MG_DIRECTORY_PATH;
+                std::string cache_dir = resolve_writable_cache_dir();
+                mg_directory_path = strdup(!cache_dir.empty() ? cache_dir.c_str() : origin_dir.c_str());
             }
+            is_custom_mg_dir = true;
+        } else {
+            mg_directory_path = DEFAULT_MG_DIRECTORY_PATH;
         }
     }
-    config_file_path = concatenate(mg_directory_path, "/config.json");
+    std::string local_cfg = std::string(mg_directory_path) + "/config.json";
+    if (access(local_cfg.c_str(), R_OK) == 0 || origin_dir.empty()) {
+        config_file_path = concatenate(mg_directory_path, "/config.json");
+    } else {
+        std::string origin_cfg = origin_dir + "/config.json";
+        config_file_path = strdup(origin_cfg.c_str());
+    }
     log_file_path = concatenate(mg_directory_path, "/latest.log");
     glsl_cache_file_path = concatenate(mg_directory_path, "/glsl_cache.tmp");
     stats_file_path = concatenate(mg_directory_path, "/stats.json");
 
-    if (mkdir(mg_directory_path, 0755) != 0 && errno != EEXIST) {
+    if (!mkdir_p(mg_directory_path)) {
         LOG_E("Error creating MG directory.\n")
         return 0;
     }
