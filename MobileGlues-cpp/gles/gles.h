@@ -470,6 +470,8 @@ extern "C"
     GL_FUNC_TYPEDEF(void, glGetQueryObjecti64vEXT, GLuint id, GLenum pname, GLint64* params)
     GL_FUNC_TYPEDEF(void, glBindFragDataLocationEXT, GLuint program, GLuint colorNumber, const GLchar* name)
     GL_FUNC_TYPEDEF(void*, glMapBufferOES, GLenum target, GLenum access)
+    GL_FUNC_TYPEDEF(void, glEGLImageTargetTexture2DOES, GLenum target, GLeglImageOES image)
+    GL_FUNC_TYPEDEF(void, glEGLImageTargetRenderbufferStorageOES, GLenum target, GLeglImageOES image)
 
     GL_FUNC_TYPEDEF(void, glMultiDrawArraysIndirectEXT, GLenum mode, const void* indirect, GLsizei drawcount,
                     GLsizei stride)
@@ -848,6 +850,8 @@ extern "C"
         GL_FUNC_DECL(glGetQueryObjecti64vEXT)
         GL_FUNC_DECL(glBindFragDataLocationEXT)
         GL_FUNC_DECL(glMapBufferOES)
+        GL_FUNC_DECL(glEGLImageTargetTexture2DOES)
+        GL_FUNC_DECL(glEGLImageTargetRenderbufferStorageOES)
 
         GL_FUNC_DECL(glMultiDrawArraysIndirectEXT)
         GL_FUNC_DECL(glMultiDrawElementsIndirectEXT)
