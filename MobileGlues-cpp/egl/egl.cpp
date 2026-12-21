@@ -286,7 +286,31 @@ namespace {
                                                            : global_settings.custom_gl_version.Minor;
     }
 
-    bool makeBackendContextAttributes(const EGLint* attrib_list, std::vector<EGLint>* backend_attributes,
+    bool hasExtensionToken(const char* extensions, const char* target) {
+        if (!extensions || !target) return false;
+        const size_t target_len = strlen(target);
+        const char* p = extensions;
+        while (*p != '\0') {
+            while (*p == ' ') ++p;
+            const char* start = p;
+            while (*p != '\0' && *p != ' ') ++p;
+            if (static_cast<size_t>(p - start) == target_len &&
+                memcmp(start, target, target_len) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool backendSupportsNoError(EGLDisplay dpy) {
+        LOAD_EGL(eglQueryString)
+        if (!egl_eglQueryString) return false;
+        const char* exts = egl_eglQueryString(dpy, EGL_EXTENSIONS);
+        return hasExtensionToken(exts, "EGL_KHR_create_context_no_error");
+    }
+
+    bool makeBackendContextAttributes(EGLDisplay dpy, const EGLint* attrib_list,
+                                      std::vector<EGLint>* backend_attributes,
                                       EGLint* frontend_major, EGLint* frontend_minor, EGLint* frontend_flags,
                                       EGLint* error) {
         *frontend_flags = 0;
@@ -301,9 +325,10 @@ namespace {
         bool saw_major_version = false;
         bool saw_minor_version = false;
         bool saw_profile_mask = false;
+        bool requested_no_error = false;
         EGLint requested_profile_mask = kVirtualDesktopProfileMask;
         std::vector<EGLint> rewritten;
-        rewritten.reserve(backend_attributes->size() + 3);
+        rewritten.reserve(backend_attributes->size() + 5);
 
         for (size_t i = 0; i + 1 < backend_attributes->size(); i += 2) {
             const EGLint attribute = (*backend_attributes)[i];
@@ -363,6 +388,12 @@ namespace {
                         attribute == EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT) &&
                        value == EGL_TRUE) {
                 *frontend_flags |= GL_CONTEXT_FLAG_ROBUST_ACCESS_BIT;
+            } else if (attribute == EGL_CONTEXT_OPENGL_NO_ERROR_KHR) {
+                if (value != EGL_TRUE && value != EGL_FALSE) {
+                    *error = EGL_BAD_ATTRIBUTE;
+                    return false;
+                }
+                requested_no_error = (value == EGL_TRUE);
             }
 
             if (isDesktopOnlyContextAttribute(attribute)) {
@@ -398,11 +429,23 @@ namespace {
             return false;
         }
 
+        if (requested_no_error) {
+            if ((*frontend_flags & (GL_CONTEXT_FLAG_DEBUG_BIT | GL_CONTEXT_FLAG_ROBUST_ACCESS_BIT)) != 0) {
+                *error = EGL_BAD_MATCH;
+                return false;
+            }
+            *frontend_flags |= GL_CONTEXT_FLAG_NO_ERROR_BIT;
+        }
+
         *frontend_major = requested_major;
         *frontend_minor = requested_minor;
 
         rewritten.push_back(EGL_CONTEXT_CLIENT_VERSION);
         rewritten.push_back(kBackendDesktopGlClientVersion);
+        if (requested_no_error && backendSupportsNoError(dpy)) {
+            rewritten.push_back(EGL_CONTEXT_OPENGL_NO_ERROR_KHR);
+            rewritten.push_back(EGL_TRUE);
+        }
         rewritten.push_back(EGL_NONE);
         *backend_attributes = std::move(rewritten);
         return true;
@@ -784,7 +827,7 @@ extern "C"
         EGLint frontend_minor = 0;
         EGLint context_error = EGL_SUCCESS;
         EGLint frontend_flags = 0;
-        if (!makeBackendContextAttributes(attrib_list, &backend_attributes, &frontend_major, &frontend_minor,
+        if (!makeBackendContextAttributes(dpy, attrib_list, &backend_attributes, &frontend_major, &frontend_minor,
                                           &frontend_flags, &context_error)) {
             ETRACE("eglCreateContext(desktop, dpy=%p, share=%p) rejected before reaching the backend: %s [%s]", dpy,
                    share_context, mg_egl_error_name(context_error), describeAttributes(attrib_list).c_str());
