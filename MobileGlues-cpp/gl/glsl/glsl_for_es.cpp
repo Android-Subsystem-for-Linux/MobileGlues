@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <sstream>
 #include "cache.h"
+#include "reserved_identifiers.h"
 #include "uniform_defaults.h"
 #include "../../version.h"
 
@@ -253,7 +254,7 @@ std::string GLSLtoGLSLES(const char* glsl_code, GLenum glsl_type, uint essl_vers
     // which were stored already stripped, from being taken for that.
     std::string sha256_string(glsl_code);
     sha256_string += "\n//" + std::to_string(MAJOR) + "." + std::to_string(MINOR) + "." + std::to_string(REVISION) +
-                     "|" + std::to_string(essl_version) + "|udef";
+                     "|" + std::to_string(essl_version) + "|udef2";
     const char* cachedESSL = Cache::get_instance().get(sha256_string.c_str());
     if (cachedESSL) {
         LOG_D("GLSL Hit Cache:\n%s\n-->\n%s", glsl_code, cachedESSL)
@@ -860,6 +861,7 @@ std::string GLSLtoGLSLES_2(const char* glsl_code, GLenum glsl_type, uint essl_ve
     }
 
     // Post-processing ESSL
+    essl = restore_reserved_identifiers(essl, glsl_code);
 
     if (glsl_type != GL_COMPUTE_SHADER) {
         essl = removeLayoutBinding(essl);
