@@ -8,8 +8,10 @@
 #include "DSAWrapper.h"
 #include <cassert>
 #include <ska/flat_hash_map.hpp>
+#include "../buffer.h"
 #include "../texture.h"
 #include "../pixel.h"
+#include "../transfer.h"
 #include "../mg.h"
 
 #define DEBUG 0
@@ -1320,9 +1322,7 @@ void glBindTextureUnit(GLuint unit, GLuint texture) {
 // With a pack buffer bound every `pixels` argument is an offset, so a null one
 // means "start of the buffer" rather than "no destination".
 static bool mgPackBufferBound() {
-    GLint pbo = 0;
-    GLES.glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pbo);
-    return pbo != 0;
+    return mg_driver_bound_buffer(GL_PIXEL_PACK_BUFFER) != 0;
 }
 
 // The pack state the driver will use, resolved once.
@@ -1345,10 +1345,9 @@ static mg_pack_state_t mgPackState(GLsizei width, GLsizei height, GLenum format,
     const GLsizei texelSize = pixel_sizeof(format, type);
     if (texelSize <= 0 || width <= 0 || height <= 0) return s;
 
-    GLint packAlign = 4, packRowLength = 0;
-    GLES.glGetIntegerv(GL_PACK_ALIGNMENT, &packAlign);
-    GLES.glGetIntegerv(GL_PACK_ROW_LENGTH, &packRowLength);
-    if (packAlign <= 0) packAlign = 1;
+    const mg_pixel_pack_state_t pack = mg_current_pixel_pack_state();
+    GLint packAlign = pack.alignment > 0 ? pack.alignment : 1;
+    GLint packRowLength = pack.row_length;
 
     const size_t rowPixels = static_cast<size_t>(packRowLength > 0 ? packRowLength : width);
     s.row_bytes = widthalign(rowPixels * static_cast<size_t>(texelSize), packAlign);
@@ -1366,11 +1365,8 @@ static mg_pack_state_t mgPackState(GLsizei width, GLsizei height, GLenum format,
     // real -- so a size check that ignores them is short by exactly that offset
     // and accepts a buffer the read then overruns. They belong in span, not in the
     // strides, which the per-slice advance uses.
-    GLint skipRows = 0, skipPixels = 0;
-    GLES.glGetIntegerv(GL_PACK_SKIP_ROWS, &skipRows);
-    GLES.glGetIntegerv(GL_PACK_SKIP_PIXELS, &skipPixels);
-    if (skipRows < 0) skipRows = 0;
-    if (skipPixels < 0) skipPixels = 0;
+    GLint skipRows = pack.skip_rows > 0 ? pack.skip_rows : 0;
+    GLint skipPixels = pack.skip_pixels > 0 ? pack.skip_pixels : 0;
     s.start = static_cast<size_t>(skipRows) * s.row_bytes + static_cast<size_t>(skipPixels) * texelSize;
 
     const size_t lastRow = static_cast<size_t>(width) * static_cast<size_t>(texelSize);

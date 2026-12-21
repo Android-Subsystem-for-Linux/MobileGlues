@@ -96,6 +96,24 @@ extern "C"
         GLint pack_lsb_first;
         GLint pack_image_height;
         GLint pack_skip_images;
+
+        // Per-context mirrors of the GLES-native unpack and pack pixel-store
+        // parameters. Living in gl_state_s keeps them bound to the context
+        // across cross-thread eglMakeCurrent migrations so a thread cannot
+        // observe stale thread_local pixel-store state.
+        GLint unpack_alignment;
+        GLint unpack_row_length;
+        GLint unpack_skip_rows;
+        GLint unpack_skip_pixels;
+        GLint unpack_image_height;
+        GLint unpack_skip_images;
+        GLboolean unpack_mirror_valid;
+
+        GLint pack_alignment;
+        GLint pack_row_length;
+        GLint pack_skip_rows;
+        GLint pack_skip_pixels;
+        GLboolean pack_mirror_valid;
     };
     typedef struct gl_state_s* gl_state_t;
     // Where gl_state points when no tracked context is current. Every member is a

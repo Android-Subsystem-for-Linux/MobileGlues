@@ -6,7 +6,6 @@
 // End of Source File Header
 
 #include <cctype>
-#include <mutex>
 #include "shader.h"
 
 #include <GL/gl.h>
@@ -20,20 +19,22 @@
 
 #define DEBUG 0
 
-struct shader_t shaderInfo;
+thread_local struct shader_t shaderInfo;
 
-UnorderedMap<GLuint, bool> shader_map_is_sampler_buffer_emulated;
-
-// The uniform initialisers stripped from each translated shader, applied by
-// glLinkProgram once a program using the shader links. A shader without any has
-// no entry.
-UnorderedMap<GLuint, std::vector<uniform_default_t>> shader_uniform_defaults;
-
-// Original desktop GLSL source passed to glShaderSource so glGetShaderiv(
-// GL_SHADER_SOURCE_LENGTH) and glGetShaderSource return what the application
-// uploaded rather than the translated ESSL length/text.
-static std::mutex shader_original_sources_mutex;
-static UnorderedMap<GLuint, std::string> shader_original_sources;
+GLenum mg_get_shader_type(GLuint shader) {
+    if (shader != 0) {
+        const GLenum cached = mg_shader_lookup_type(shader);
+        if (cached != 0) {
+            return cached;
+        }
+    }
+    GLint type = 0;
+    GLES.glGetShaderiv(shader, GL_SHADER_TYPE, &type);
+    if (shader != 0 && type != 0) {
+        mg_shader_cache_type(shader, static_cast<GLenum>(type));
+    }
+    return static_cast<GLenum>(type);
+}
 
 bool can_run_essl3(unsigned int esversion, const char* glsl) {
     if (strncmp(glsl, "#version 100", 12) == 0) {
@@ -68,7 +69,7 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string, c
     shaderInfo.converted = "";
     shaderInfo.frag_data_changed_converted.clear();
     shaderInfo.frag_data_changed = 0;
-    shader_uniform_defaults.erase(shader);
+    mg_shader_clear_uniform_defaults(shader);
     size_t l = 0;
     for (int i = 0; i < count; i++)
         l += (length && length[i] >= 0) ? length[i] : strlen(string[i]);
@@ -88,6 +89,7 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string, c
     }
 
     bool is_sampler_buffer_emulated = hardware->emulate_texture_buffer && check_if_sampler_buffer_used(glsl_src);
+    std::vector<uniform_default_t> uniform_defaults;
 
     if (is_direct_shader(glsl_src.c_str())) {
         LOG_D("[INFO] [Shader] Direct shader source: ")
@@ -97,10 +99,8 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string, c
         int glsl_version = getGLSLVersion(glsl_src.c_str());
         LOG_D("[INFO] [Shader] Shader source: ")
         LOG_D("%s", glsl_src.c_str())
-        GLint shaderType;
-        GLES.glGetShaderiv(shader, GL_SHADER_TYPE, &shaderType);
+        GLenum shaderType = mg_get_shader_type(shader);
         int return_code = 0;
-        std::vector<uniform_default_t> uniform_defaults;
         essl_src = GLSLtoGLSLES(glsl_src.c_str(), shaderType, hardware->es_version, glsl_version, return_code,
                                 &uniform_defaults);
 
@@ -110,21 +110,16 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string, c
         }
         if (!uniform_defaults.empty()) {
             LOG_D("[INFO] [Shader] %zu uniform default(s) kept for shader %u", uniform_defaults.size(), shader)
-            shader_uniform_defaults[shader] = std::move(uniform_defaults);
         }
         LOG_D("\n[INFO] [Shader] Converted Shader source: \n%s", essl_src.c_str())
     }
     if (!essl_src.empty()) {
-        {
-            std::lock_guard<std::mutex> lock(shader_original_sources_mutex);
-            shader_original_sources[shader] = glsl_src;
-        }
+        mg_shader_record_source(shader, std::move(glsl_src), std::move(uniform_defaults),
+                                hardware->emulate_texture_buffer, is_sampler_buffer_emulated);
         shaderInfo.id = shader;
         shaderInfo.converted = essl_src;
         const char* converted = essl_src.c_str();
         GLES.glShaderSource(shader, 1, &converted, nullptr);
-        if (hardware->emulate_texture_buffer)
-            shader_map_is_sampler_buffer_emulated[shader] = is_sampler_buffer_emulated;
     } else
         LOG_E("Failed to convert glsl.")
     CHECK_GL_ERROR
@@ -133,17 +128,8 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string, c
 void glGetShaderiv(GLuint shader, GLenum pname, GLint* params) {
     LOG()
     if (pname == GL_SHADER_SOURCE_LENGTH && params != nullptr) {
-        bool found = false;
         GLint len = 0;
-        {
-            std::lock_guard<std::mutex> lock(shader_original_sources_mutex);
-            auto it = shader_original_sources.find(shader);
-            if (it != shader_original_sources.end()) {
-                len = it->second.empty() ? 0 : static_cast<GLint>(it->second.size() + 1);
-                found = true;
-            }
-        }
-        if (found) {
+        if (mg_shader_get_original_source_length(shader, &len)) {
             *params = len;
             CHECK_GL_ERROR
             return;
@@ -162,32 +148,11 @@ void glGetShaderiv(GLuint shader, GLenum pname, GLint* params) {
 
 void glGetShaderSource(GLuint shader, GLsizei bufSize, GLsizei* length, GLchar* source) {
     LOG()
-    bool found = false;
-    {
-        std::lock_guard<std::mutex> lock(shader_original_sources_mutex);
-        auto it = shader_original_sources.find(shader);
-        if (it != shader_original_sources.end()) {
-            found = true;
-            if (bufSize == 0 || (bufSize > 0 && source == nullptr)) {
-                if (length != nullptr) *length = 0;
-                return;
-            }
-            if (bufSize > 0) {
-                const std::string& orig = it->second;
-                const size_t copy_len = std::min(orig.size(), static_cast<size_t>(bufSize - 1));
-                if (copy_len > 0) {
-                    memcpy(source, orig.data(), copy_len);
-                }
-                source[copy_len] = '\0';
-                if (length != nullptr) {
-                    *length = static_cast<GLsizei>(copy_len);
-                }
-                return;
-            }
+    bool invalid_value = false;
+    if (mg_shader_copy_original_source(shader, bufSize, length, source, &invalid_value)) {
+        if (invalid_value) {
+            mg_set_gl_error(GL_INVALID_VALUE);
         }
-    }
-    if (found) {
-        mg_set_gl_error(GL_INVALID_VALUE);
         return;
     }
     GLES.glGetShaderSource(shader, bufSize, length, source);
@@ -197,12 +162,7 @@ void glGetShaderSource(GLuint shader, GLsizei bufSize, GLsizei* length, GLchar* 
 void glDeleteShader(GLuint shader) {
     LOG()
     if (shader != 0) {
-        {
-            std::lock_guard<std::mutex> lock(shader_original_sources_mutex);
-            shader_original_sources.erase(shader);
-        }
-        shader_uniform_defaults.erase(shader);
-        shader_map_is_sampler_buffer_emulated.erase(shader);
+        mg_shader_record_delete(shader);
     }
     GLES.glDeleteShader(shader);
     CHECK_GL_ERROR
@@ -224,7 +184,9 @@ GLuint glCreateShader(GLenum shaderType) {
     LOG()
     LOG_D("glCreateShader(%s)", glEnumToString(shaderType))
     GLuint shader = GLES.glCreateShader(shaderType);
-    if (shader != 0 && hardware->emulate_texture_buffer) shader_map_is_sampler_buffer_emulated[shader] = false;
+    if (shader != 0) {
+        mg_shader_record_create(shader, shaderType, hardware->emulate_texture_buffer);
+    }
     CHECK_GL_ERROR
     return shader;
 }

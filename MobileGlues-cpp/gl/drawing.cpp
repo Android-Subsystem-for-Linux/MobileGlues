@@ -10,6 +10,7 @@
 #include "buffer.h"
 #include "framebuffer.h"
 #include "mg.h"
+#include "program.h"
 #include "texture.h"
 #include "../egl/context.h"
 
@@ -19,10 +20,6 @@ GLuint bufSampelerProg;
 GLuint bufSampelerLoc;
 std::string bufSampelerName;
 
-extern UnorderedMap<GLuint, bool> program_map_is_sampler_buffer_emulated;
-
-UnorderedMap<GLuint, SamplerInfo> g_samplerCacheForSamplerBuffer;
-
 namespace {
 
 // The unit gl/texture.cpp parks the emulated buffer texture on. Kept in step with
@@ -30,31 +27,13 @@ namespace {
 // which borrows the same one.
 const GLint kBufferTextureUnit = 15;
 
-// Everything the two program maps have to say about one program, held so the
-// sampler list is not copied out of the map on every draw.
-//
-// It is not a cache of the lookups themselves. Both maps are re-probed on every
-// call, because both carry this layer's invalidation points and neither can reach
-// a file-local cache: glCreateProgram clears
-// program_map_is_sampler_buffer_emulated[program] and erases the sampler entry --
-// it exists for that, because GL hands the name of a deleted program straight back
-// out -- and glAttachShader sets the flag. Remembering either answer let a recycled
-// name keep the previous program's uniform locations, and glUseProgram cannot be
-// the invalidation point instead: it is filtered when the name repeats, and a
-// recycled name does repeat.
-//
-// What is kept is the copy below, valid only while the sampler entry it came from
-// is still the entry the map holds for this program. Copied rather than pointed at
-// across calls because g_samplerCacheForSamplerBuffer is process-wide with no lock,
-// so a pointer into it would not survive a rehash or an erase performed on another
-// thread.
+// Thread-local copy of the current share group's sampler-buffer emulation
+// uniforms for a single program, validated by (group_id, program, generation)
+// from the mutex-protected per-share-group store in gl/program.cpp.
 struct resolved_program_t {
+    uint64_t group_id = 0;
     GLuint program = 0;
-    // The entry the copy below was taken from, and the only thing that says the
-    // copy still describes this program. A mismatch costs one copy, never a wrong
-    // answer; the map's entries are inserted by this function alone, always from
-    // the live program, so a hit at the same address is the entry that was copied.
-    const SamplerInfo* source = nullptr;
+    uint64_t generation = 0;
     bool emulated = false;
     GLint locWidth = -1;
     GLint locHeight = -1;
@@ -66,13 +45,14 @@ struct resolved_program_t {
 thread_local resolved_program_t g_resolved_program;
 
 const resolved_program_t& resolve_program(GLuint program) {
-    // find() rather than operator[]: this used to insert a default-constructed
-    // entry for every program the application ever drew with, on the draw path,
-    // and could rehash the map while doing it.
-    const auto emu = program_map_is_sampler_buffer_emulated.find(program);
-    if (emu == program_map_is_sampler_buffer_emulated.end() || !emu->second) {
+    uint64_t group_id = 0;
+    uint64_t generation = 0;
+    bool has_cached = false;
+    SamplerInfo info{};
+    if (!mg_program_resolve_sampler_buffer(program, &group_id, &generation, &has_cached, &info)) {
+        g_resolved_program.group_id = group_id;
         g_resolved_program.program = program;
-        g_resolved_program.source = nullptr;
+        g_resolved_program.generation = 0;
         g_resolved_program.emulated = false;
         g_resolved_program.locWidth = -1;
         g_resolved_program.locHeight = -1;
@@ -80,26 +60,18 @@ const resolved_program_t& resolve_program(GLuint program) {
         return g_resolved_program;
     }
 
-    auto it = g_samplerCacheForSamplerBuffer.find(program);
-    if (it != g_samplerCacheForSamplerBuffer.end() && g_resolved_program.program == program &&
-        g_resolved_program.source == &it->second) {
+    if (has_cached && g_resolved_program.group_id == group_id && g_resolved_program.program == program &&
+        g_resolved_program.generation == generation && generation != 0) {
         return g_resolved_program;
     }
 
-    const SamplerInfo* info = nullptr;
-    if (it != g_samplerCacheForSamplerBuffer.end()) {
-        info = &it->second;
-    } else {
+    if (!has_cached) {
         // Value-initialised: SamplerInfo has no default member initialisers, and
         // the entry is stored even when the program turns out not to carry the
-        // emulation uniforms. The old code inserted the entry *before* that check
-        // and returned without filling it in, so every later draw with the same
-        // program read whatever the allocation happened to hold -- and reprobing
-        // was skipped anyway because the key was present.
-        SamplerInfo built{};
-        built.locWidth = GLES.glGetUniformLocation(program, "u_BufferTexWidth");
-        built.locHeight = GLES.glGetUniformLocation(program, "u_BufferTexHeight");
-        if (built.locWidth == -1) {
+        // emulation uniforms.
+        info.locWidth = GLES.glGetUniformLocation(program, "u_BufferTexWidth");
+        info.locHeight = GLES.glGetUniformLocation(program, "u_BufferTexHeight");
+        if (info.locWidth == -1) {
             LOG_W("u_BufferTexWidth uniform not found in program %d", program);
         } else {
             GLint numUniforms = 0;
@@ -115,20 +87,21 @@ const resolved_program_t& resolve_program(GLuint program) {
                 GLES.glGetActiveUniform(program, i, bufSize, &length, &size, &type, name);
 
                 if (type == GL_SAMPLER_2D || type == GL_INT_SAMPLER_2D) {
-                    built.samplers.push_back(GLES.glGetUniformLocation(program, name));
+                    info.samplers.push_back(GLES.glGetUniformLocation(program, name));
                 }
             }
         }
-        info = &(g_samplerCacheForSamplerBuffer[program] = std::move(built));
+        generation = mg_program_store_sampler_buffer(program, info);
     }
 
+    g_resolved_program.group_id = group_id;
     g_resolved_program.program = program;
-    g_resolved_program.source = info;
+    g_resolved_program.generation = generation;
     g_resolved_program.samplers.clear();
 
     // A program with no u_BufferTexWidth has nothing to receive, which is what the
     // early return used to say.
-    if (info->locWidth == -1) {
+    if (info.locWidth == -1) {
         g_resolved_program.emulated = false;
         g_resolved_program.locWidth = -1;
         g_resolved_program.locHeight = -1;
@@ -136,9 +109,9 @@ const resolved_program_t& resolve_program(GLuint program) {
     }
 
     g_resolved_program.emulated = true;
-    g_resolved_program.locWidth = info->locWidth;
-    g_resolved_program.locHeight = info->locHeight;
-    g_resolved_program.samplers = info->samplers;
+    g_resolved_program.locWidth = info.locWidth;
+    g_resolved_program.locHeight = info.locHeight;
+    g_resolved_program.samplers = std::move(info.samplers);
     return g_resolved_program;
 }
 
