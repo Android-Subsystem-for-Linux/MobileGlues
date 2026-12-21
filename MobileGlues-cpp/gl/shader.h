@@ -21,12 +21,14 @@ struct shader_t {
     int frag_data_changed;
 };
 
-extern struct shader_t shaderInfo;
+extern thread_local struct shader_t shaderInfo;
 
 #ifdef __cplusplus
 extern "C"
 {
 #endif
+
+    GLenum mg_get_shader_type(GLuint shader);
 
     GLAPI GLAPIENTRY void glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string,
                                          const GLint* length);
