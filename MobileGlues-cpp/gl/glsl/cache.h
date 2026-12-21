@@ -12,10 +12,14 @@
 #include "../../config/config.h"
 #include "../../config/settings.h"
 
-#include <list>
 #include <array>
-#include <string>
 #include <cstdint>
+#include <list>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
 class Cache {
 public:
@@ -28,7 +32,7 @@ public:
     Cache(const Cache&) = delete;
     Cache& operator=(const Cache&) = delete;
 
-    const char* get(const char* glsl);
+    std::optional<std::string> get(const char* glsl);
     void put(const char* glsl, const char* essl);
     bool load();
     // Serialises the whole cache immediately. put() no longer calls this on
@@ -50,6 +54,8 @@ private:
         size_t operator()(const std::array<uint8_t, 32>& key) const;
     };
 
+    mutable std::mutex mutex_;
+    std::mutex io_mutex_;
     std::list<CacheEntry> cacheList;
     using ListIterator = std::list<CacheEntry>::iterator;
     UnorderedMap<std::array<uint8_t, 32>, ListIterator, SHA256Hash> cacheMap;
@@ -64,8 +70,11 @@ private:
     int64_t lastSaveNs = 0;
 
     static std::array<uint8_t, 32> computeSHA256(const uint8_t* data, size_t length);
-    void maintainCacheSize();
-    void flushIfDue();
+    void maintainCacheSizeLocked();
+    bool takeSnapshotIfDueLocked(std::vector<std::pair<std::array<uint8_t, 32>, std::string>>& snapshot);
+    void takeSnapshotLocked(std::vector<std::pair<std::array<uint8_t, 32>, std::string>>& snapshot);
+    void writeSnapshot(const std::vector<std::pair<std::array<uint8_t, 32>, std::string>>& snapshot);
+    bool loadLocked();
 };
 
 #endif

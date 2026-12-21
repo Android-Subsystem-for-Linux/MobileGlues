@@ -6,11 +6,14 @@
 // End of Source File Header
 
 #include "cache.h"
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <limits>
 #include <string>
+#include <unistd.h>
 
 using namespace std;
 
@@ -166,8 +169,8 @@ size_t Cache::SHA256Hash::operator()(const array<uint8_t, 32>& key) const {
 // lock around cacheList that nothing in this class has today, and a background
 // writer racing an Android kill has the same failure window anyway.
 namespace {
-    constexpr int kPendingEntriesBeforeSave = 16;
-    constexpr int64_t kSaveIntervalNs = 5LL * 1000 * 1000 * 1000;
+    constexpr int kPendingEntriesBeforeSave = 4;
+    constexpr int64_t kSaveIntervalNs = 1LL * 1000 * 1000 * 1000;
 
     int64_t monotonic_now_ns() {
         // CLOCK_MONOTONIC, so a wall-clock jump -- which Android does hand out
@@ -201,7 +204,10 @@ namespace {
 } // namespace
 
 Cache::Cache() {
-    load();
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (global_settings.max_glsl_cache_size > 0) {
+        loadLocked();
+    }
     lastSaveNs = monotonic_now_ns();
 }
 
@@ -213,38 +219,71 @@ Cache::~Cache() {
     // trivially destructible, glsl_cache_file_path is a never-freed raw pointer,
     // and this object is constructed lazily on the first translation, hence
     // destroyed before either of them.
-    if (pendingEntries > 0) save();
+    std::vector<std::pair<std::array<uint8_t, 32>, std::string>> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (pendingEntries <= 0) return;
+        takeSnapshotLocked(snapshot);
+    }
+    writeSnapshot(snapshot);
 }
 
-void Cache::flushIfDue() {
-    if (pendingEntries == 0) return;
-    if (pendingEntries < kPendingEntriesBeforeSave && (monotonic_now_ns() - lastSaveNs) < kSaveIntervalNs) return;
-    save();
+void Cache::takeSnapshotLocked(std::vector<std::pair<std::array<uint8_t, 32>, std::string>>& snapshot) {
+    pendingEntries = 0;
+    lastSaveNs = monotonic_now_ns();
+    snapshot.clear();
+    snapshot.reserve(cacheList.size());
+    for (const auto& entry : cacheList) {
+        snapshot.emplace_back(entry.sha256, entry.essl);
+    }
 }
 
-const char* Cache::get(const char* glsl) {
-    if (global_settings.max_glsl_cache_size <= 0) return nullptr;
-    flushIfDue();
+bool Cache::takeSnapshotIfDueLocked(std::vector<std::pair<std::array<uint8_t, 32>, std::string>>& snapshot) {
+    if (pendingEntries == 0) return false;
+    if (pendingEntries < kPendingEntriesBeforeSave && (monotonic_now_ns() - lastSaveNs) < kSaveIntervalNs) {
+        return false;
+    }
+    takeSnapshotLocked(snapshot);
+    return true;
+}
+
+std::optional<std::string> Cache::get(const char* glsl) {
+    if (global_settings.max_glsl_cache_size <= 0 || glsl == nullptr) return std::nullopt;
 
     const size_t length = strlen(glsl);
-    auto hash = computeSHA256(reinterpret_cast<const uint8_t*>(glsl), length);
-    auto it = cacheMap.find(hash);
-    if (it == cacheMap.end()) {
+    const auto hash = computeSHA256(reinterpret_cast<const uint8_t*>(glsl), length);
+
+    std::optional<std::string> result;
+    std::vector<std::pair<std::array<uint8_t, 32>, std::string>> snapshot;
+    bool shouldSave = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        shouldSave = takeSnapshotIfDueLocked(snapshot);
+        auto it = cacheMap.find(hash);
+        if (it != cacheMap.end()) {
+            cacheList.splice(cacheList.end(), cacheList, it->second);
+            result = it->second->essl;
+        }
+    }
+
+    if (shouldSave) {
+        writeSnapshot(snapshot);
+    }
+
+    if (!result.has_value()) {
         // A miss is what put() follows; a hit ends the translation here, so only
         // the miss is worth remembering.
         g_hash_memo_valid = false;
         g_hash_memo_source.assign(glsl, length);
         g_hash_memo_digest = hash;
         g_hash_memo_valid = true;
-        return nullptr;
     }
 
-    cacheList.splice(cacheList.end(), cacheList, it->second);
-    return it->second->essl.c_str();
+    return result;
 }
 
 void Cache::put(const char* glsl, const char* essl) {
-    if (global_settings.max_glsl_cache_size <= 0) return;
+    if (global_settings.max_glsl_cache_size <= 0 || glsl == nullptr || essl == nullptr) return;
 
     const size_t length = strlen(glsl);
     array<uint8_t, 32> hash;
@@ -254,26 +293,35 @@ void Cache::put(const char* glsl, const char* essl) {
     } else {
         hash = computeSHA256(reinterpret_cast<const uint8_t*>(glsl), length);
     }
-    size_t esslStrSize = strlen(essl) + 1;
+    const size_t esslLen = strlen(essl);
+    const size_t esslStrSize = esslLen + 1;
+    const size_t entryMemory = sizeof(CacheEntry::sha256) + sizeof(size_t) + esslStrSize;
 
-    size_t entryMemory = sizeof(CacheEntry::sha256) + sizeof(size_t) + esslStrSize;
+    std::vector<std::pair<std::array<uint8_t, 32>, std::string>> snapshot;
+    bool shouldSave = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (auto it = cacheMap.find(hash); it != cacheMap.end()) {
+            cacheSize -= (sizeof(CacheEntry::sha256) + sizeof(size_t) + it->second->size);
+            cacheList.erase(it->second);
+            cacheMap.erase(it);
+        }
 
-    if (auto it = cacheMap.find(hash); it != cacheMap.end()) {
-        cacheSize -= (sizeof(CacheEntry::sha256) + sizeof(size_t) + it->second->size);
-        cacheList.erase(it->second);
-        cacheMap.erase(it);
+        cacheList.emplace_back(CacheEntry{hash, string(essl, esslLen), esslStrSize});
+        cacheMap[hash] = prev(cacheList.end());
+        cacheSize += entryMemory;
+
+        maintainCacheSizeLocked();
+        ++pendingEntries;
+        shouldSave = takeSnapshotIfDueLocked(snapshot);
     }
 
-    cacheList.emplace_back(CacheEntry{hash, essl, esslStrSize});
-    cacheMap[hash] = prev(cacheList.end());
-    cacheSize += entryMemory;
-
-    maintainCacheSize();
-    ++pendingEntries;
-    flushIfDue();
+    if (shouldSave) {
+        writeSnapshot(snapshot);
+    }
 }
 
-void Cache::maintainCacheSize() {
+void Cache::maintainCacheSizeLocked() {
     if (global_settings.max_glsl_cache_size <= 0) return;
     while (cacheSize > global_settings.max_glsl_cache_size && !cacheList.empty()) {
         const auto& oldEntry = cacheList.front();
@@ -285,45 +333,96 @@ void Cache::maintainCacheSize() {
 }
 
 bool Cache::load() {
-    try {
-        // check_path() runs long before the first translation, but the path is a
-        // global that starts null and ifstream would take it straight to fopen.
-        if (!glsl_cache_file_path) return false;
-        ifstream file(glsl_cache_file_path, ios::binary);
-        if (!file) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    return loadLocked();
+}
 
-        size_t count;
-        file.read(reinterpret_cast<char*>(&count), sizeof(count));
+bool Cache::loadLocked() {
+    if (global_settings.max_glsl_cache_size <= 0) return false;
+    // check_path() runs long before the first translation, but the path is a
+    // global that starts null and ifstream would take it straight to fopen.
+    if (!glsl_cache_file_path) return false;
 
-        while (count--) {
-            array<uint8_t, 32> hash{};
-            size_t esslSize;
-
-            file.read(reinterpret_cast<char*>(hash.data()), hash.size());
-            file.read(reinterpret_cast<char*>(&esslSize), sizeof(esslSize));
-
-            string essl(esslSize, '\0');
-            file.read(essl.data(), (long)esslSize);
-
-            if (cacheMap.count(hash)) continue;
-
-            size_t entryMemory = sizeof(CacheEntry::sha256) + sizeof(size_t) + esslSize;
-            cacheSize += entryMemory;
-
-            cacheList.emplace_back(CacheEntry{hash, move(essl), esslSize});
-            cacheMap[hash] = prev(cacheList.end());
-        }
-
-        maintainCacheSize();
-        return true;
-    }
-    catch (...) {
+    auto discardCorrupt = [&]() {
         LOG_W_FORCE("Error while loading glsl cache file. Clearing it...")
         cacheMap.clear();
         cacheSize = 0;
         cacheList.clear();
-        save();
+        std::remove(glsl_cache_file_path);
         return false;
+    };
+
+    try {
+        ifstream file(glsl_cache_file_path, ios::binary | ios::ate);
+        if (!file) return false;
+
+        const std::streamoff rawFileSize = file.tellg();
+        if (rawFileSize < static_cast<std::streamoff>(sizeof(size_t))) {
+            return discardCorrupt();
+        }
+        const size_t fileSize = static_cast<size_t>(rawFileSize);
+        const size_t maxCacheSize = global_settings.max_glsl_cache_size;
+        if (fileSize > maxCacheSize * 2 + sizeof(size_t)) {
+            return discardCorrupt();
+        }
+
+        file.seekg(0, ios::beg);
+        if (!file) return discardCorrupt();
+
+        size_t count = 0;
+        if (!file.read(reinterpret_cast<char*>(&count), sizeof(count))) {
+            return discardCorrupt();
+        }
+        size_t remaining = fileSize - sizeof(count);
+        constexpr size_t kMinEntryDiskBytes = sizeof(CacheEntry::sha256) + sizeof(size_t) + 1;
+        if (count > remaining / kMinEntryDiskBytes) {
+            return discardCorrupt();
+        }
+
+        for (size_t i = 0; i < count; ++i) {
+            array<uint8_t, 32> hash{};
+            size_t esslSize = 0;
+
+            if (remaining < hash.size() + sizeof(esslSize)) {
+                return discardCorrupt();
+            }
+            if (!file.read(reinterpret_cast<char*>(hash.data()), static_cast<std::streamsize>(hash.size()))) {
+                return discardCorrupt();
+            }
+            if (!file.read(reinterpret_cast<char*>(&esslSize), sizeof(esslSize))) {
+                return discardCorrupt();
+            }
+            remaining -= hash.size() + sizeof(esslSize);
+
+            if (esslSize == 0 || esslSize > maxCacheSize || esslSize > remaining ||
+                esslSize > static_cast<size_t>(std::numeric_limits<std::streamsize>::max())) {
+                return discardCorrupt();
+            }
+
+            string essl(esslSize, '\0');
+            if (!file.read(essl.data(), static_cast<std::streamsize>(esslSize))) {
+                return discardCorrupt();
+            }
+            remaining -= esslSize;
+
+            while (!essl.empty() && essl.back() == '\0') {
+                essl.pop_back();
+            }
+            if (cacheMap.count(hash)) continue;
+
+            const size_t storedSize = essl.size() + 1;
+            const size_t entryMemory = sizeof(CacheEntry::sha256) + sizeof(size_t) + storedSize;
+            cacheSize += entryMemory;
+
+            cacheList.emplace_back(CacheEntry{hash, move(essl), storedSize});
+            cacheMap[hash] = prev(cacheList.end());
+        }
+
+        maintainCacheSizeLocked();
+        return true;
+    }
+    catch (...) {
+        return discardCorrupt();
     }
 }
 
@@ -331,33 +430,38 @@ void Cache::save() {
     if (global_settings.max_glsl_cache_size <= 0) return;
     if (!glsl_cache_file_path) return;
 
-    // Cleared before the attempt, not after it. save() serialises the whole list
-    // every time, so the counter is a trigger and not a record of what is
-    // missing: if this write fails, the next one still writes those entries, and
-    // clearing here is what stops a device with a full or unwritable /sdcard
-    // from retrying a whole-file write on every single compile.
-    pendingEntries = 0;
-    lastSaveNs = monotonic_now_ns();
+    std::vector<std::pair<std::array<uint8_t, 32>, std::string>> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        takeSnapshotLocked(snapshot);
+    }
+    writeSnapshot(snapshot);
+}
 
-    // Written to a sibling and renamed over the cache instead of truncating the
-    // live file: the write costs the same, but a crash in the middle of one can
-    // no longer leave a half-written file that load() can only react to by
-    // discarding every entry in it. rename(2) is atomic against this process
-    // dying, which is the failure this cache has; it promises nothing about
-    // power loss, which regenerable data does not need protecting from.
-    const string temp_path = string(glsl_cache_file_path) + ".new";
+void Cache::writeSnapshot(const std::vector<std::pair<std::array<uint8_t, 32>, std::string>>& snapshot) {
+    if (global_settings.max_glsl_cache_size <= 0) return;
+    if (!glsl_cache_file_path) return;
+
+    std::lock_guard<std::mutex> io_lock(io_mutex_);
+
+    // Written to a thread-unique sibling and renamed over the cache instead of
+    // truncating the live file: the write costs the same, but a crash or
+    // concurrent writer cannot corrupt the live file or another save's temp file.
+    static std::atomic<uint64_t> s_save_seq{0};
+    const string temp_path = string(glsl_cache_file_path) + ".new." + std::to_string(getpid()) + "." +
+                             std::to_string(s_save_seq.fetch_add(1, std::memory_order_relaxed));
     {
         ofstream file(temp_path, ios::binary);
         if (!file) return;
 
-        size_t count = cacheList.size();
+        size_t count = snapshot.size();
         file.write(reinterpret_cast<const char*>(&count), sizeof(count));
 
-        for (const auto& entry : cacheList) {
-            file.write(reinterpret_cast<const char*>(entry.sha256.data()), (long)entry.sha256.size());
-            size_t esslSize = entry.size;
+        for (const auto& [sha256, essl] : snapshot) {
+            file.write(reinterpret_cast<const char*>(sha256.data()), static_cast<std::streamsize>(sha256.size()));
+            size_t esslSize = essl.size() + 1;
             file.write(reinterpret_cast<const char*>(&esslSize), sizeof(esslSize));
-            file.write(entry.essl.data(), (long)esslSize);
+            file.write(essl.c_str(), static_cast<std::streamsize>(esslSize));
         }
 
         file.flush();
