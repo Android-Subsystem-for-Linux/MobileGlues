@@ -15,7 +15,8 @@
 struct gles_func_t g_gles_func{};
 namespace FSR1_Context { GLuint g_renderFBO = 0; bool g_dirty = false; }
 void set_gl_state_current_draw_fbo(GLuint v) { gl_state->current_draw_fbo = v; }
-void mg_set_gl_error(GLenum) {}
+static GLenum last_gl_error = GL_NO_ERROR;
+void mg_set_gl_error(GLenum err) { last_gl_error = err; }
 int __android_log_print(int, const char*, const char*, ...) { return 0; }
 extern "C" void write_log(const char*, ...) {}
 global_settings_t global_settings{};
@@ -24,18 +25,22 @@ thread_local gl_state_t gl_state = &g_default_gl_state;
 
 // --- fake driver ----------------------------------------------------------
 static std::map<int, GLuint> physical;   // attachment index -> texture name
+static std::map<int, GLenum> physical_target;
+static std::map<int, GLint>  physical_layer;
 static std::vector<GLenum>   draw_list;  // what the driver was last told
 static GLuint bound_draw_fb = 0;
 
 static void fake_bind_fb(GLenum, GLuint fb) { bound_draw_fb = fb; }
-static void fake_fbtex2d(GLenum, GLenum att, GLenum, GLuint tex, GLint) {
+static void fake_fbtex2d(GLenum, GLenum att, GLenum textarget, GLuint tex, GLint) {
     physical[att - GL_COLOR_ATTACHMENT0] = tex;
+    physical_target[att - GL_COLOR_ATTACHMENT0] = textarget;
 }
 static void fake_fbrb(GLenum, GLenum att, GLenum, GLuint rb) {
     physical[att - GL_COLOR_ATTACHMENT0] = rb;
 }
-static void fake_fblayer(GLenum, GLenum att, GLuint tex, GLint, GLint) {
+static void fake_fblayer(GLenum, GLenum att, GLuint tex, GLint, GLint layer) {
     physical[att - GL_COLOR_ATTACHMENT0] = tex;
+    physical_layer[att - GL_COLOR_ATTACHMENT0] = layer;
 }
 static void fake_fbtex(GLenum, GLenum att, GLuint tex, GLint) {
     physical[att - GL_COLOR_ATTACHMENT0] = tex;
@@ -156,6 +161,69 @@ int main() {
     expect("FBO 0 glDrawBuffer(GL_NONE) -> GL_NONE", draw_list.empty() ? 0 : draw_list[0], GL_NONE);
     glReadBuffer(GL_BACK_LEFT);
     expect("FBO 0 glReadBuffer(GL_BACK_LEFT) -> GL_BACK", last_read_buf, GL_BACK);
+
+    printf("10. GL_EXT_framebuffer_object aliases share core state and handle 1D/3D\n");
+    physical.clear();
+    physical_target.clear();
+    physical_layer.clear();
+    glBindFramebufferEXT(GL_FRAMEBUFFER, 42);
+    expect("glBindFramebufferEXT bound FBO 42", bound_draw_fb, 42);
+    glFramebufferTexture1DEXT(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_1D, 201, 0);
+    expect("1D EXT attaches texture 201", physical[0], 201);
+    expect("1D EXT maps GL_TEXTURE_1D -> GL_TEXTURE_2D", physical_target[0], GL_TEXTURE_2D);
+    glFramebufferTexture3DEXT(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_3D, 202, 0, 5);
+    expect("3D EXT attaches texture 202", physical[1], 202);
+    expect("3D EXT forwards zoffset=5 to layer", static_cast<GLuint>(physical_layer[1]), 5);
+    glFramebufferRenderbufferEXT(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_RENDERBUFFER, 203);
+    expect("renderbuffer EXT attaches 203", physical[2], 203);
+    expect("glCheckFramebufferStatusEXT complete", glCheckFramebufferStatusEXT(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+
+    // Shuffling draw buffers must preserve attachments recorded through *EXT entry points.
+    {
+        GLenum b[] = {GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT0};
+        glDrawBuffers(2, b);
+    }
+    expect("shuffle moves 3D EXT texture 202 to slot 0", physical[0], 202);
+    expect("shuffle preserves 3D zoffset=5 on slot 0", static_cast<GLuint>(physical_layer[0]), 5);
+    expect("shuffle moves 1D EXT texture 201 to slot 1", physical[1], 201);
+    expect("shuffle preserves 1D->2D target on slot 1", physical_target[1], GL_TEXTURE_2D);
+
+    // Invalid textarget must set GL_INVALID_OPERATION and not overwrite the attachment.
+    last_gl_error = GL_NO_ERROR;
+    glFramebufferTexture1DEXT(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 999, 0);
+    expect("1D EXT rejects GL_TEXTURE_2D", last_gl_error, GL_INVALID_OPERATION);
+    expect("1D EXT error leaves physical[0] unmodified", physical[0], 202);
+    expect("1D EXT error leaves physical[1] unmodified", physical[1], 201);
+    last_gl_error = GL_NO_ERROR;
+    glFramebufferTexture3DEXT(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, 999, 0, 1);
+    expect("3D EXT rejects GL_TEXTURE_2D", last_gl_error, GL_INVALID_OPERATION);
+    expect("3D EXT error leaves physical[0] unmodified", physical[0], 202);
+    expect("3D EXT error leaves physical[1] unmodified", physical[1], 201);
+    {
+        GLuint fb = 42;
+        glDeleteFramebuffersEXT(1, &fb);
+    }
+    expect("glDeleteFramebuffersEXT unbinds active FBO", bound_draw_fb, 0);
+
+    printf("11. renderbuffer internal format conversion maps desktop unsized formats\n");
+    expect("GL_RGBA -> GL_RGBA8", mg_convert_renderbuffer_internal_format(GL_RGBA), GL_RGBA8);
+    expect("GL_RGB -> GL_RGB8", mg_convert_renderbuffer_internal_format(GL_RGB), GL_RGB8);
+    expect("GL_RED -> GL_R8", mg_convert_renderbuffer_internal_format(GL_RED), GL_R8);
+    expect("GL_RG -> GL_RG8", mg_convert_renderbuffer_internal_format(GL_RG), GL_RG8);
+    expect("GL_DEPTH_COMPONENT -> GL_DEPTH_COMPONENT24",
+           mg_convert_renderbuffer_internal_format(GL_DEPTH_COMPONENT), GL_DEPTH_COMPONENT24);
+    expect("GL_DEPTH_COMPONENT32 -> GL_DEPTH_COMPONENT24",
+           mg_convert_renderbuffer_internal_format(GL_DEPTH_COMPONENT32), GL_DEPTH_COMPONENT24);
+    expect("GL_DEPTH_STENCIL -> GL_DEPTH24_STENCIL8",
+           mg_convert_renderbuffer_internal_format(GL_DEPTH_STENCIL), GL_DEPTH24_STENCIL8);
+    expect("GL_STENCIL_INDEX -> GL_STENCIL_INDEX8",
+           mg_convert_renderbuffer_internal_format(GL_STENCIL_INDEX), GL_STENCIL_INDEX8);
+    expect("GL_STENCIL_INDEX4 -> GL_STENCIL_INDEX8",
+           mg_convert_renderbuffer_internal_format(GL_STENCIL_INDEX4), GL_STENCIL_INDEX8);
+    expect("sized GL_RGBA16F preserved",
+           mg_convert_renderbuffer_internal_format(GL_RGBA16F), GL_RGBA16F);
+    expect("sized GL_DEPTH_COMPONENT32F preserved",
+           mg_convert_renderbuffer_internal_format(GL_DEPTH_COMPONENT32F), GL_DEPTH_COMPONENT32F);
 
     printf("\n%s (%d failures)\n", fails ? "FAILED" : "all checks passed", fails);
     return fails != 0;

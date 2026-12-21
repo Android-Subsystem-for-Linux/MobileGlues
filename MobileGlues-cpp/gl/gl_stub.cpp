@@ -379,8 +379,7 @@ STUB_FUNCTION_HEAD(void, glVertexAttribI4ubv, GLuint index, const GLubyte *v) ST
 STUB_FUNCTION_HEAD(void, glVertexAttribI4usv, GLuint index, const GLushort *v) STUB_FUNCTION_END_NO_RETURN(void, glVertexAttribI4usv,index,v)
 //STUB_FUNCTION_HEAD(void, glBindFragDataLocation, GLuint program, GLuint color, const GLchar *name) STUB_FUNCTION_END_NO_RETURN(void, glBindFragDataLocation,program,color,name)
 //GLAPI GLAPIENTRY void glBindFragDataLocation(GLuint program, GLuint color, const GLchar *name) {}
-STUB_FUNCTION_HEAD(void, glFramebufferTexture1D, GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) STUB_FUNCTION_END_NO_RETURN(void, glFramebufferTexture1D,target,attachment,textarget,texture,level)
-STUB_FUNCTION_HEAD(void, glFramebufferTexture3D, GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level, GLint zoffset) STUB_FUNCTION_END_NO_RETURN(void, glFramebufferTexture3D,target,attachment,textarget,texture,level,zoffset)
+// glFramebufferTexture1D / glFramebufferTexture3D implemented in gl/framebuffer.cpp
 // Shader
 //STUB_FUNCTION_HEAD(void, glReleaseShaderCompiler,void) STUB_FUNCTION_END_NO_RETURN(void, glReleaseShaderCompiler,);
 // Program
@@ -1641,8 +1640,7 @@ STUB_FUNCTION_HEAD(void, glFogCoordfvEXT,const GLfloat* coord); STUB_FUNCTION_EN
 STUB_FUNCTION_HEAD(void, glFogCoorddEXT, GLdouble coord); STUB_FUNCTION_END_NO_RETURN(void, glFogCoorddEXT,coord)
 STUB_FUNCTION_HEAD(void, glFogCoorddvEXT,const GLdouble* coord); STUB_FUNCTION_END_NO_RETURN(void, glFogCoorddvEXT,coord)
 STUB_FUNCTION_HEAD(void, glFogCoordPointerEXT, GLenum type, GLsizei stride, const void* pointer); STUB_FUNCTION_END_NO_RETURN(void, glFogCoordPointerEXT,type,stride,pointer)
-STUB_FUNCTION_HEAD(void, glFramebufferTexture1DEXT, GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level); STUB_FUNCTION_END_NO_RETURN(void, glFramebufferTexture1DEXT,target,attachment,textarget,texture,level)
-STUB_FUNCTION_HEAD(void, glFramebufferTexture3DEXT, GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level, GLint zoffset); STUB_FUNCTION_END_NO_RETURN(void, glFramebufferTexture3DEXT,target,attachment,textarget,texture,level,zoffset)
+// glFramebufferTexture1DEXT / glFramebufferTexture3DEXT implemented in gl/framebuffer.cpp
 STUB_FUNCTION_HEAD(void, glProgramEnvParameters4fvEXT, GLenum target, GLuint index, GLsizei count, const GLfloat* params); STUB_FUNCTION_END_NO_RETURN(void, glProgramEnvParameters4fvEXT,target,index,count,params)
 STUB_FUNCTION_HEAD(void, glProgramLocalParameters4fvEXT, GLenum target, GLuint index, GLsizei count, const GLfloat* params); STUB_FUNCTION_END_NO_RETURN(void, glProgramLocalParameters4fvEXT,target,index,count,params)
 //STUB_FUNCTION_HEAD(void, glBindFragDataLocationEXT, GLuint program, GLuint color, const GLchar* name); STUB_FUNCTION_END_NO_RETURN(void, glBindFragDataLocationEXT,program,color,name)

@@ -66,8 +66,12 @@ extern "C"
     GLAPI GLAPIENTRY void glDeleteFramebuffers(GLsizei n, const GLuint* names);
     GLAPI GLAPIENTRY void glBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0,
                                             GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter);
+    GLAPI GLAPIENTRY void glFramebufferTexture1D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture,
+                                                 GLint level);
     GLAPI GLAPIENTRY void glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture,
                                                  GLint level);
+    GLAPI GLAPIENTRY void glFramebufferTexture3D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture,
+                                                 GLint level, GLint zoffset);
     GLAPI GLAPIENTRY void glFramebufferTexture(GLenum target, GLenum attachment, GLuint texture, GLint level);
     GLAPI GLAPIENTRY void glFramebufferTextureLayer(GLenum target, GLenum attachment, GLuint texture, GLint level,
                                                     GLint layer);
@@ -78,9 +82,23 @@ extern "C"
     GLAPI GLAPIENTRY void glReadBuffer(GLenum src);
     GLAPI GLAPIENTRY GLenum glCheckFramebufferStatus(GLenum target);
 
+    GLAPI GLAPIENTRY void glBindFramebufferEXT(GLenum target, GLuint framebuffer);
+    GLAPI GLAPIENTRY void glDeleteFramebuffersEXT(GLsizei n, const GLuint* names);
+    GLAPI GLAPIENTRY void glFramebufferTexture1DEXT(GLenum target, GLenum attachment, GLenum textarget, GLuint texture,
+                                                    GLint level);
+    GLAPI GLAPIENTRY void glFramebufferTexture2DEXT(GLenum target, GLenum attachment, GLenum textarget, GLuint texture,
+                                                    GLint level);
+    GLAPI GLAPIENTRY void glFramebufferTexture3DEXT(GLenum target, GLenum attachment, GLenum textarget, GLuint texture,
+                                                    GLint level, GLint zoffset);
+    GLAPI GLAPIENTRY void glFramebufferRenderbufferEXT(GLenum target, GLenum attachment, GLenum renderbuffertarget,
+                                                       GLuint renderbuffer);
+    GLAPI GLAPIENTRY GLenum glCheckFramebufferStatusEXT(GLenum target);
+
 #ifdef __cplusplus
 }
 #endif
+
+GLenum mg_convert_renderbuffer_internal_format(GLenum internalFormat);
 
 void InitFramebufferMap(size_t expectedSize);
 
