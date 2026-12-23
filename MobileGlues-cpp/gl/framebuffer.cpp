@@ -293,9 +293,49 @@ void reattach(GLenum target, GLenum attachment, const attachment_t& a) {
     }
 }
 
+GLenum mg_convert_renderbuffer_internal_format(GLenum internalFormat) {
+    switch (internalFormat) {
+    case GL_RGBA:
+        return GL_RGBA8;
+    case GL_RGB:
+        return GL_RGB8;
+    case GL_RED:
+        return GL_R8;
+    case GL_RG:
+        return GL_RG8;
+    case GL_DEPTH_COMPONENT:
+    case GL_DEPTH_COMPONENT32:
+        return GL_DEPTH_COMPONENT24;
+    case GL_DEPTH_STENCIL:
+        return GL_DEPTH24_STENCIL8;
+    case GL_STENCIL_INDEX:
+    case GL_STENCIL_INDEX1:
+    case GL_STENCIL_INDEX4:
+    case GL_STENCIL_INDEX16:
+        return GL_STENCIL_INDEX8;
+    default:
+        return internalFormat;
+    }
+}
+
+void glFramebufferTexture1D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) {
+    if (texture != 0 && textarget != GL_TEXTURE_1D) {
+        mg_set_gl_error(GL_INVALID_OPERATION);
+        return;
+    }
+    glFramebufferTexture2D(target, attachment, GL_TEXTURE_2D, texture, level);
+}
 void glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) {
     update_attachment(target, attachment, {attach_kind_t::Texture2D, textarget, texture, level, 0});
     GLES.glFramebufferTexture2D(target, attachment, textarget, texture, level);
+}
+void glFramebufferTexture3D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level,
+                            GLint zoffset) {
+    if (texture != 0 && textarget != GL_TEXTURE_3D) {
+        mg_set_gl_error(GL_INVALID_OPERATION);
+        return;
+    }
+    glFramebufferTextureLayer(target, attachment, texture, level, texture != 0 ? zoffset : 0);
 }
 void glFramebufferTexture(GLenum target, GLenum attachment, GLuint texture, GLint level) {
     // Kind rather than a made-up GL_TEXTURE_2D. This entry point attaches the
@@ -341,22 +381,60 @@ void restore_home_attachments(framebuffer_t& fbo) {
     fbo.draw_buffer_map.clear();
 }
 
-// The ARB spellings, which these three had while they were NATIVE_FUNCTION_HEAD
-// entries -- that macro emits a `name##ARB` alias next to every function it
-// defines, and moving them here quietly dropped three of the 500-odd aliases the
-// library exports. An application that resolves glDeleteFramebuffersARB, as
-// anything written against EXT_framebuffer_object does, got a null pointer.
-//
-// Not on Apple: Mach-O has no symbol aliases and clang refuses the attribute
-// there ("aliases are not supported on darwin"), which is why
-// NATIVE_FUNCTION_HEAD leaves the ARB names out on that platform as well.
+// GL_ARB_framebuffer_object and GL_EXT_framebuffer_object entry-point aliases.
+// ELF platforms use zero-cost symbol aliases; Mach-O lacks alias attributes so
+// Apple builds emit thin forwarding wrappers for host unit tests.
 #ifndef __APPLE__
 extern "C" {
 GLAPI GLAPIENTRY void glDeleteFramebuffersARB(GLsizei n, const GLuint* names) __attribute__((alias("glDeleteFramebuffers")));
+GLAPI GLAPIENTRY void glFramebufferTexture1DARB(GLenum target, GLenum attachment, GLenum textarget, GLuint texture,
+                                                GLint level) __attribute__((alias("glFramebufferTexture1D")));
+GLAPI GLAPIENTRY void glFramebufferTexture3DARB(GLenum target, GLenum attachment, GLenum textarget, GLuint texture,
+                                                GLint level, GLint zoffset) __attribute__((alias("glFramebufferTexture3D")));
 GLAPI GLAPIENTRY void glFramebufferRenderbufferARB(GLenum target, GLenum attachment, GLenum renderbuffertarget,
                                                    GLuint renderbuffer) __attribute__((alias("glFramebufferRenderbuffer")));
 GLAPI GLAPIENTRY void glFramebufferTextureLayerARB(GLenum target, GLenum attachment, GLuint texture, GLint level,
                                                    GLint layer) __attribute__((alias("glFramebufferTextureLayer")));
+
+GLAPI GLAPIENTRY void glBindFramebufferEXT(GLenum target, GLuint framebuffer) __attribute__((alias("glBindFramebuffer")));
+GLAPI GLAPIENTRY void glDeleteFramebuffersEXT(GLsizei n, const GLuint* names) __attribute__((alias("glDeleteFramebuffers")));
+GLAPI GLAPIENTRY void glFramebufferTexture1DEXT(GLenum target, GLenum attachment, GLenum textarget, GLuint texture,
+                                                GLint level) __attribute__((alias("glFramebufferTexture1D")));
+GLAPI GLAPIENTRY void glFramebufferTexture2DEXT(GLenum target, GLenum attachment, GLenum textarget, GLuint texture,
+                                                GLint level) __attribute__((alias("glFramebufferTexture2D")));
+GLAPI GLAPIENTRY void glFramebufferTexture3DEXT(GLenum target, GLenum attachment, GLenum textarget, GLuint texture,
+                                                GLint level, GLint zoffset) __attribute__((alias("glFramebufferTexture3D")));
+GLAPI GLAPIENTRY void glFramebufferRenderbufferEXT(GLenum target, GLenum attachment, GLenum renderbuffertarget,
+                                                   GLuint renderbuffer) __attribute__((alias("glFramebufferRenderbuffer")));
+GLAPI GLAPIENTRY GLenum glCheckFramebufferStatusEXT(GLenum target) __attribute__((alias("glCheckFramebufferStatus")));
+}
+#else
+extern "C" {
+GLAPI GLAPIENTRY void glBindFramebufferEXT(GLenum target, GLuint framebuffer) {
+    glBindFramebuffer(target, framebuffer);
+}
+GLAPI GLAPIENTRY void glDeleteFramebuffersEXT(GLsizei n, const GLuint* names) {
+    glDeleteFramebuffers(n, names);
+}
+GLAPI GLAPIENTRY void glFramebufferTexture1DEXT(GLenum target, GLenum attachment, GLenum textarget, GLuint texture,
+                                                GLint level) {
+    glFramebufferTexture1D(target, attachment, textarget, texture, level);
+}
+GLAPI GLAPIENTRY void glFramebufferTexture2DEXT(GLenum target, GLenum attachment, GLenum textarget, GLuint texture,
+                                                GLint level) {
+    glFramebufferTexture2D(target, attachment, textarget, texture, level);
+}
+GLAPI GLAPIENTRY void glFramebufferTexture3DEXT(GLenum target, GLenum attachment, GLenum textarget, GLuint texture,
+                                                GLint level, GLint zoffset) {
+    glFramebufferTexture3D(target, attachment, textarget, texture, level, zoffset);
+}
+GLAPI GLAPIENTRY void glFramebufferRenderbufferEXT(GLenum target, GLenum attachment, GLenum renderbuffertarget,
+                                                   GLuint renderbuffer) {
+    glFramebufferRenderbuffer(target, attachment, renderbuffertarget, renderbuffer);
+}
+GLAPI GLAPIENTRY GLenum glCheckFramebufferStatusEXT(GLenum target) {
+    return glCheckFramebufferStatus(target);
+}
 }
 #endif
 
@@ -439,9 +517,37 @@ void glDrawBuffer(GLenum buffer) {
     }
     CHECK_GL_ERROR;
 }
+static GLenum map_default_fbo_buffer(GLenum buf) {
+    switch (buf) {
+    case GL_BACK_LEFT:
+    case GL_FRONT_LEFT:
+    case GL_FRONT:
+    case GL_LEFT:
+    case GL_FRONT_AND_BACK:
+        return GL_BACK;
+    default:
+        return buf;
+    }
+}
+
 void glDrawBuffers(GLsizei n, const GLenum* bufs) {
     LOG()
     if (current_draw_fbo == 0) {
+        if (n > 0 && bufs != nullptr) {
+            constexpr GLsizei kStackMax = 16;
+            GLenum stack_bufs[kStackMax];
+            std::vector<GLenum> heap_bufs;
+            GLenum* mapped = stack_bufs;
+            if (n > kStackMax) {
+                heap_bufs.resize(static_cast<size_t>(n));
+                mapped = heap_bufs.data();
+            }
+            for (GLsizei i = 0; i < n; ++i) {
+                mapped[i] = map_default_fbo_buffer(bufs[i]);
+            }
+            GLES.glDrawBuffers(n, mapped);
+            return;
+        }
         GLES.glDrawBuffers(n, bufs);
         return;
     }
@@ -536,7 +642,11 @@ void glDrawBuffers(GLsizei n, const GLenum* bufs) {
     GLES.glDrawBuffers(n, new_bufs.data());
 }
 void glReadBuffer(GLenum src) {
-    if (current_read_fbo != 0 && src >= GL_COLOR_ATTACHMENT0 && src < GL_COLOR_ATTACHMENT0 + max_color_attachments_or_default()) {
+    if (current_read_fbo == 0) {
+        GLES.glReadBuffer(map_default_fbo_buffer(src));
+        return;
+    }
+    if (src >= GL_COLOR_ATTACHMENT0 && src < GL_COLOR_ATTACHMENT0 + max_color_attachments_or_default()) {
         framebuffer_t& fbo = get_framebuffer(current_read_fbo);
         init_framebuffer(fbo);
         const size_t index = static_cast<size_t>(src - GL_COLOR_ATTACHMENT0);
