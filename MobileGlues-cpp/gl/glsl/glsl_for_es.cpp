@@ -14,12 +14,15 @@
 #include <fstream>
 #include "../log.h"
 #include "glslang/SPIRV/GlslangToSpv.h"
+#include <cctype>
 #include <string>
+#include <string_view>
 #include <regex>
 #include <strstream>
 #include <algorithm>
 #include <sstream>
 #include "cache.h"
+#include "reserved_identifiers.h"
 #include "uniform_defaults.h"
 #include "../../version.h"
 
@@ -253,7 +256,7 @@ std::string GLSLtoGLSLES(const char* glsl_code, GLenum glsl_type, uint essl_vers
     // which were stored already stripped, from being taken for that.
     std::string sha256_string(glsl_code);
     sha256_string += "\n//" + std::to_string(MAJOR) + "." + std::to_string(MINOR) + "." + std::to_string(REVISION) +
-                     "|" + std::to_string(essl_version) + "|udef";
+                     "|" + std::to_string(essl_version) + "|udef2";
     const char* cachedESSL = Cache::get_instance().get(sha256_string.c_str());
     if (cachedESSL) {
         LOG_D("GLSL Hit Cache:\n%s\n-->\n%s", glsl_code, cachedESSL)
@@ -293,9 +296,10 @@ std::string replace_line_starting_with(const std::string& glslCode, const std::s
             current++;
         }
 
-        // Check whether #line directive
+        // Check whether the line starts with the requested prefix.
         bool isLineDirective = false;
-        if (current + 5 <= length && glslCode.compare(current, 5, "#line") == 0) {
+        if (!starting.empty() && current + starting.size() <= length &&
+            glslCode.compare(current, starting.size(), starting) == 0) {
             isLineDirective = true;
         }
 
@@ -570,15 +574,27 @@ std::string preprocess_glsl(const std::string& glsl, GLenum shaderType) {
     return ret;
 }
 
-int get_or_add_glsl_version(std::string& glsl) {
+static bool has_compatibility_profile(const std::string& glsl) {
+    static const std::regex compat_pattern(R"(#version\s+\d{3}\s+compatibility\b)");
+    return std::regex_search(glsl, compat_pattern);
+}
+
+static int get_or_add_glsl_version(std::string& glsl, bool& needs_legacy_lowering) {
     int glsl_version = getGLSLVersion(glsl.c_str());
+    const bool is_compat = has_compatibility_profile(glsl);
+    needs_legacy_lowering = (glsl_version == -1) || (glsl_version < 140) || is_compat;
     if (glsl_version == -1) {
-        glsl_version = 150;
-        glsl.insert(0, "#version 150\n");
+        glsl_version = 330;
+        glsl.insert(0, "#version 330\n");
     } else if (glsl_version < 140) {
-        // force upgrade glsl version
-        glsl = replace_line_starting_with(glsl, "#version", "#version 150 compatibility\n");
-        glsl_version = 150;
+        // glslang rejects compatibility profile for SPIR-V and requires >= 330
+        // core for explicit fragment output locations.
+        glsl = replace_line_starting_with(glsl, "#version", "#version 330\n");
+        glsl_version = 330;
+    } else if (is_compat) {
+        const int target_ver = glsl_version < 330 ? 330 : glsl_version;
+        glsl = replace_line_starting_with(glsl, "#version", "#version " + std::to_string(target_ver) + "\n");
+        glsl_version = target_ver;
     }
 
     LOG_D("GLSL version: %d", glsl_version)
@@ -626,7 +642,7 @@ std::vector<unsigned int> glsl_to_spirv(GLenum shader_type, int glsl_version, co
 
     TBuiltInResource TBuiltInResource_resources = InitResources();
 
-    if (!shader.parse(&TBuiltInResource_resources, glsl_version, true, EShMsgDefault)) {
+    if (!shader.parse(&TBuiltInResource_resources, glsl_version, /*forwardCompatible=*/false, EShMsgDefault)) {
         LOG_D("GLSL Compiling ERROR: \n%s", shader.getInfoLog())
         errc = -1;
         return {};
@@ -677,7 +693,8 @@ static bool spvc_ok(spvc_context context, spvc_result res, const char* what) {
     return false;
 }
 
-std::string spirv_to_essl(std::vector<unsigned int> spirv, uint essl_version, int& errc) {
+static std::string spirv_to_essl(std::vector<unsigned int> spirv, uint essl_version, GLenum glsl_type,
+                                 bool strip_auto_io_locations, int& errc) {
     spvc_parsed_ir ir = nullptr;
     spvc_compiler compiler_glsl = nullptr;
     spvc_compiler_options options = nullptr;
@@ -730,6 +747,36 @@ std::string spirv_to_essl(std::vector<unsigned int> spirv, uint essl_version, in
         errc = -1;
         return "";
     }
+    // Shaders without explicit layout(location = ...) rely on glBindAttribLocation
+    // and name-based varying linking. glslang's setAutoMapLocations() invents
+    // sequential locations required by SPIR-V, which in ESSL >= 3.10 would override
+    // glBindAttribLocation and mismatch varyings declared in different orders.
+    if (strip_auto_io_locations) {
+        spvc_resources resources = nullptr;
+        if (spvc_ok(context, spvc_compiler_create_shader_resources(compiler_glsl, &resources),
+                    "spvc_compiler_create_shader_resources") &&
+            resources) {
+            const spvc_reflected_resource* list = nullptr;
+            size_t count = 0;
+            if (spvc_ok(context,
+                        spvc_resources_get_resource_list_for_type(resources, SPVC_RESOURCE_TYPE_STAGE_INPUT, &list,
+                                                                  &count),
+                        "spvc_resources_get_resource_list_for_type(STAGE_INPUT)")) {
+                for (size_t i = 0; i < count; ++i) {
+                    spvc_compiler_unset_decoration(compiler_glsl, list[i].id, SpvDecorationLocation);
+                }
+            }
+            if (glsl_type != GL_FRAGMENT_SHADER &&
+                spvc_ok(context,
+                        spvc_resources_get_resource_list_for_type(resources, SPVC_RESOURCE_TYPE_STAGE_OUTPUT, &list,
+                                                                  &count),
+                        "spvc_resources_get_resource_list_for_type(STAGE_OUTPUT)")) {
+                for (size_t i = 0; i < count; ++i) {
+                    spvc_compiler_unset_decoration(compiler_glsl, list[i].id, SpvDecorationLocation);
+                }
+            }
+        }
+    }
     if (!spvc_ok(context, spvc_compiler_compile(compiler_glsl, &result), "spvc_compiler_compile") || !result) {
         errc = -1;
         return "";
@@ -741,11 +788,127 @@ std::string spirv_to_essl(std::vector<unsigned int> spirv, uint essl_version, in
     return essl;
 }
 
+static bool is_ident_char(unsigned char c) {
+    return std::isalnum(c) || c == '_';
+}
+
+static std::string strip_glsl_comments(std::string_view src) {
+    std::string out;
+    out.reserve(src.size());
+    const size_t n = src.size();
+    for (size_t i = 0; i < n;) {
+        if (i + 1 < n && src[i] == '/' && src[i + 1] == '/') {
+            i += 2;
+            while (i < n && src[i] != '\n') ++i;
+            out.push_back(' ');
+        } else if (i + 1 < n && src[i] == '/' && src[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/')) {
+                if (src[i] == '\n') out.push_back('\n');
+                ++i;
+            }
+            if (i + 1 < n) {
+                i += 2;
+            } else {
+                i = n;
+            }
+            out.push_back(' ');
+        } else {
+            out.push_back(src[i++]);
+        }
+    }
+    return out;
+}
+
+static bool has_identifier(const std::string& src, const char* ident) {
+    const size_t n = strlen(ident);
+    size_t pos = 0;
+    while ((pos = src.find(ident, pos)) != std::string::npos) {
+        const bool left_ok = (pos == 0) || !is_ident_char(static_cast<unsigned char>(src[pos - 1]));
+        const bool right_ok = (pos + n == src.size()) || !is_ident_char(static_cast<unsigned char>(src[pos + n]));
+        if (left_ok && right_ok) return true;
+        pos += n;
+    }
+    return false;
+}
+
+static bool has_layout_location(const std::string& src) {
+    size_t pos = 0;
+    while ((pos = src.find("layout", pos)) != std::string::npos) {
+        const bool left_ok = (pos == 0) || !is_ident_char(static_cast<unsigned char>(src[pos - 1]));
+        const bool right_ok = (pos + 6 == src.size()) || !is_ident_char(static_cast<unsigned char>(src[pos + 6]));
+        pos += 6;
+        if (!left_ok || !right_ok) continue;
+        size_t i = pos;
+        while (i < src.size() && std::isspace(static_cast<unsigned char>(src[i]))) ++i;
+        if (i >= src.size() || src[i] != '(') continue;
+        int depth = 1;
+        const size_t start = ++i;
+        while (i < src.size() && depth > 0) {
+            if (src[i] == '(')
+                ++depth;
+            else if (src[i] == ')')
+                --depth;
+            ++i;
+        }
+        const size_t end = (depth == 0) ? (i - 1) : i;
+        if (has_identifier(src.substr(start, end - start), "location")) {
+            return true;
+        }
+        pos = i;
+    }
+    return false;
+}
+
 static bool glslang_inited = false;
 std::string GLSLtoGLSLES_2(const char* glsl_code, GLenum glsl_type, uint essl_version, int& return_code) {
+    const bool strip_auto_io_locations = !has_layout_location(strip_glsl_comments(glsl_code));
     std::string correct_glsl_str = preprocess_glsl(glsl_code, glsl_type);
     LOG_D("Firstly converted GLSL:\n%s", correct_glsl_str.c_str())
-    int glsl_version = get_or_add_glsl_version(correct_glsl_str);
+    const std::string uncommented_glsl = strip_glsl_comments(correct_glsl_str);
+    bool needs_legacy_lowering = false;
+    int glsl_version = get_or_add_glsl_version(correct_glsl_str, needs_legacy_lowering);
+    if (needs_legacy_lowering) {
+        std::string legacy_preamble;
+        if (glsl_type == GL_VERTEX_SHADER) {
+            legacy_preamble += "#define attribute in\n#define varying out\n";
+        } else if (glsl_type == GL_FRAGMENT_SHADER) {
+            legacy_preamble += "#define varying in\n";
+            const bool uses_frag_color = has_identifier(uncommented_glsl, "gl_FragColor");
+            const bool uses_frag_data = has_identifier(uncommented_glsl, "gl_FragData");
+            if (uses_frag_data && !uses_frag_color) {
+                legacy_preamble +=
+                    "layout(location = 0) out vec4 mg_gl_FragData[4];\n#define gl_FragData mg_gl_FragData\n";
+            } else if (uses_frag_color && !uses_frag_data) {
+                legacy_preamble +=
+                    "layout(location = 0) out vec4 mg_gl_FragColor;\n#define gl_FragColor mg_gl_FragColor\n";
+            } else if (uses_frag_color && uses_frag_data) {
+                // Keep location = 0 single-owner when both names appear (e.g. across #ifdef branches).
+                legacy_preamble +=
+                    "layout(location = 0) out vec4 mg_gl_FragData[4];\n"
+                    "#define gl_FragData mg_gl_FragData\n"
+                    "#define gl_FragColor mg_gl_FragData[0]\n";
+            }
+        }
+        legacy_preamble +=
+            "#define texture2D texture\n"
+            "#define texture2DProj textureProj\n"
+            "#define texture2DLod textureLod\n"
+            "#define texture2DProjLod textureProjLod\n"
+            "#define texture1D texture\n"
+            "#define texture3D texture\n"
+            "#define textureCube texture\n";
+        size_t insert_pos = find_insertion_point(correct_glsl_str);
+        correct_glsl_str.insert(insert_pos, legacy_preamble);
+    } else if (glsl_type == GL_FRAGMENT_SHADER && has_identifier(uncommented_glsl, "gl_FragColor")) {
+        if (glsl_version < 330) {
+            correct_glsl_str = replace_line_starting_with(correct_glsl_str, "#version", "#version 330\n");
+            glsl_version = 330;
+        }
+        size_t insert_pos = find_insertion_point(correct_glsl_str);
+        correct_glsl_str.insert(
+            insert_pos, "layout(location = 0) out vec4 mg_gl_FragColor;\n#define gl_FragColor mg_gl_FragColor\n");
+    }
 
     if (!glslang_inited) {
         glslang::InitializeProcess();
@@ -759,13 +922,14 @@ std::string GLSLtoGLSLES_2(const char* glsl_code, GLenum glsl_type, uint essl_ve
         return "";
     }
     errc = 0;
-    std::string essl = spirv_to_essl(spirv_code, essl_version, errc);
+    std::string essl = spirv_to_essl(spirv_code, essl_version, glsl_type, strip_auto_io_locations, errc);
     if (errc != 0) {
         return_code = -2;
         return "";
     }
 
     // Post-processing ESSL
+    essl = restore_reserved_identifiers(essl, glsl_code);
 
     if (glsl_type != GL_COMPUTE_SHADER) {
         essl = removeLayoutBinding(essl);
