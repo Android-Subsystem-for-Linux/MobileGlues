@@ -187,7 +187,7 @@ bool mg_display_release(EGLDisplay dpy, bool probe) {
     const auto it = g_display_refs.find(dpy);
     if (it == g_display_refs.end()) {
         ETRACE("mg_display_release(%p, probe=%d): not held at all", dpy, probe)
-        return false;
+        return !probe;
     }
     DisplayHolders& holders = it->second;
     (probe ? holders.probe : holders.app) = false;
@@ -196,6 +196,12 @@ bool mg_display_release(EGLDisplay dpy, bool probe) {
            holders.app, last)
     if (!last) return false;
     g_display_refs.erase(it);
+#ifdef MG_NO_PUBLIC_EGL
+    // Public EGL entry points are hidden in this build, so MobileGlues cannot
+    // observe whether the host application initialized EGL_DEFAULT_DISPLAY via
+    // libEGL. Never let temporary probe teardown call eglTerminate() on it.
+    if (probe) return false;
+#endif
     return true;
 }
 

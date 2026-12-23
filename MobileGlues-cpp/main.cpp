@@ -15,9 +15,21 @@
 #include "gl/mg.h"
 #include "gles/loader.h"
 #include "includes.h"
+#include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <mutex>
 #include <sys/stat.h>
+
+static std::atomic<bool> g_mg_proc_ready{false};
+
+extern "C" int mg_proc_ready(void) { return g_mg_proc_ready.load(std::memory_order_acquire) ? 1 : 0; }
+
+extern "C" void mg_ensure_init(void) {
+    if (g_mg_proc_ready.load(std::memory_order_acquire)) return;
+    static std::once_flag init_once;
+    std::call_once(init_once, proc_init);
+}
 
 #define DEBUG 0
 
@@ -80,4 +92,5 @@ void proc_init() {
     destroy_temp_egl_ctx();
 #endif
     g_initialized = 1;
+    g_mg_proc_ready.store(true, std::memory_order_release);
 }
