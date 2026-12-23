@@ -104,6 +104,9 @@ void release_locked(std::shared_ptr<MGContext> ctx) {
     mg_framebuffer_forget_context(ctx->id);
     mg_fsr1_forget_context(ctx->id);
     mg_depth_clear_forget_context(ctx->id);
+    if (ctx->share_group && ctx->share_group.use_count() == 1) {
+        mg_shader_program_forget_group(ctx->share_group->id);
+    }
     if (in_map) g_contexts.erase(it);
 }
 

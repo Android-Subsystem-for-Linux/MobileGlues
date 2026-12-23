@@ -59,12 +59,11 @@ bool mg_pack_swaps_bytes(GLenum type);
 // the length of one conversion, the glTexBuffer emulation in gl/buffer.cpp -- put
 // back what they found.
 //
-// What it cannot see is eglMakeCurrent. The driver's pixel-store block is per
-// context and swapping it is invisible from here, so the mirror belongs to the
-// gl_state it was taken against and mg_unpack_state() answers false for any
-// other. False is not a failure: it is the caller's instruction to ask the driver
-// for all six and hand the answer back through mg_unpack_state_adopt(), which is
-// where the mirror comes from in the first place.
+// The mirrors live directly inside gl_state_s (gl/mg.h), which is owned per
+// context and swapped on eglMakeCurrent. False from mg_unpack_state() /
+// mg_pixel_pack_state() means the current context has not populated its mirror
+// yet, instructing the caller to query the driver and pass the result to
+// mg_*_state_adopt().
 struct mg_unpack_state_t {
     // GL 4.6 table 23.9: an alignment of 4, everything else 0. This is also what a
     // context starts with, so the initialiser is the correct answer for a driver
@@ -79,6 +78,19 @@ struct mg_unpack_state_t {
 
 bool mg_unpack_state(mg_unpack_state_t* out);
 void mg_unpack_state_adopt(const mg_unpack_state_t& values);
+
+// Mirror of the GLES-native pack pixel-store parameters, analogous to
+// mg_unpack_state_t above, so readback conversions avoid four synchronous
+// glGetIntegerv round trips per glReadPixels.
+struct mg_pixel_pack_state_t {
+    GLint alignment = 4;   // GL_PACK_ALIGNMENT
+    GLint row_length = 0;  // GL_PACK_ROW_LENGTH
+    GLint skip_rows = 0;   // GL_PACK_SKIP_ROWS
+    GLint skip_pixels = 0; // GL_PACK_SKIP_PIXELS
+};
+
+bool mg_pixel_pack_state(mg_pixel_pack_state_t* out);
+void mg_pixel_pack_state_adopt(const mg_pixel_pack_state_t& values);
 
 
 #endif // MOBILEGLUES_PIXEL_H

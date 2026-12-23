@@ -11,6 +11,7 @@
 #include "log.h"
 #include "mg.h"
 #include "../egl/context.h"
+#include <atomic>
 #include <cstring>
 
 #define DEBUG 0
@@ -375,8 +376,16 @@ bool mg_enable_query_int(GLenum pname, GLint* out) {
     case GL_MAX_DRAW_BUFFERS: {
         // Clamped to what blend_indexed can hold, so glEnablei(GL_BLEND, i) is
         // never rejected for an index the application was told it could use.
-        GLint n = 0;
-        if (GLES.glGetIntegerv) GLES.glGetIntegerv(GL_MAX_DRAW_BUFFERS, &n);
+        static std::atomic<GLint> cached{0};
+        GLint n = cached.load(std::memory_order_relaxed);
+        if (n <= 0 && GLES.glGetIntegerv) {
+            GLint queried = 0;
+            GLES.glGetIntegerv(GL_MAX_DRAW_BUFFERS, &queried);
+            if (queried > 0) {
+                cached.store(queried, std::memory_order_relaxed);
+                n = queried;
+            }
+        }
         if (n <= 0) n = 1;
         *out = n > MG_MAX_DRAW_BUFFERS ? MG_MAX_DRAW_BUFFERS : n;
         return true;

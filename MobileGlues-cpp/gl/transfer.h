@@ -9,6 +9,7 @@
 #define MOBILEGLUES_TRANSFER_H
 
 #include "../includes.h"
+#include "pixel.h"
 #include <GL/gl.h>
 
 // ---------------------------------------------------------------------------
@@ -106,6 +107,10 @@ struct mg_upload_fix_t {
 // destination format it produces. Both go through here so the two can never
 // disagree about the same call.
 bool mg_upload_has_data(const void* pixels);
+
+// Returns the current context's GLES-native pack pixel-store parameters using
+// the per-context mirror in gl/pixel.cpp, querying the driver only on miss.
+mg_pixel_pack_state_t mg_current_pixel_pack_state();
 
 #endif // __cplusplus
 
